@@ -1,0 +1,3263 @@
+// ==UserScript==
+// @name         FishIdle 战斗统计
+// @namespace    fishidle-market-tracker
+// @version      5.1.0
+// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：自动适配近战/远程/魔法等各职业的战斗事件、技能经验、命中判定与药剂消耗；秒伤/承伤/回复/总伤害/经验/分均金币/按怪实战命中率/组队分块；v5.1.0 秒伤改用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS），支持显示组合预设（极简/标准/完整/收益/自定义）、顶部紧凑战斗条开关、伤害含溢出选项；HUD 面板可拖动/收起、置顶小窗、死亡告警、保持活跃；适配 messagepack 二进制协议并提示登录/连接异常
+// @match        https://fishidle.com/*
+// @match        https://*.fishidle.com/*
+// @run-at       document-start
+// @grant        GM_registerMenuCommand
+// ==/UserScript==
+// 本脚本以用户原始脚本为基础修改，仅做了“全职业适配/经验读取”相关改动；
+// 不限定任何玩家：@match 匹配全站所有角色页面，characterId() 从 URL/WebSocket 动态解析。以下是具体改动点：
+// 1) state 新增 lastGold，任何时刻记录最近一次总金币，作为本场“分均金币”基准（防战斗内收不到金币更新时恒为0）
+// 2) ensureFighter 支持记录职业/战斗类型，组队分块与单人浮窗显示职业标识
+// 3) CombatEnded 之外补充 EncounterEnded 作为战斗结束信号
+// 4) 技能经验行匹配增加英文名回退，新增职业/技能类型也能对上
+// 5) v4.3.0 经验读取增强：兼容 CombatPersonalProgress 直传数组 / skills / progress 等多种结构；累计经验字段
+//    兼容 totalExp/totalExperience/experience/exp 等命名；归属过滤放宽（ID 体系不一致时不误杀）；
+//    任何消息里出现技能进度结构都会兜底摄入（xpSeen 去重，不会重复计算）；新增调试模式（油猴菜单）可查看控制台收到的消息
+// 6) v4.4.0 协议适配（本次“脚本失效”的根因）：游戏 /hubs/game 已从「\x1e 分隔的 JSON 文本帧」
+//    改为「varint 长度前缀 + messagepack 二进制帧」，旧解析拿不到任何消息，浮窗永远是“等待战斗”。
+//    现在脚本内置最小 msgpack 编解码器直接解析二进制帧；发送（聊天复读）也改成 msgpack 编码；
+//    握手等文本帧仍按 JSON 处理，可兼容回退。
+// 7) v4.4.0 连接诊断：监听 /hubs/game/negotiate 的返回码，401/403 时在浮窗和控制台明确提示
+//    “登录已失效，请刷新或重新登录”，不再让人误以为是脚本坏了。
+// 8) v5.0.0 HUD 化（参考 FishIdle HUD 1.0.0）：右上角可拖动/收起的分区悬浮面板（战斗/输出与收益/
+//    队伍/药剂/命中率/技能经验），画中画置顶小窗，死亡告警（面板闪烁横幅 + 标题提示），
+//    保持活跃（后台伪装可见、战斗照常结算），游戏设置页新增“战斗统计”模块开关；
+//    旧版顶部单行战斗条保留为可选项（默认关闭）。
+// 9) v5.1.0 秒伤修正与显示组合：
+//    ① 计时改用本轮战斗会话起点（CombatStarted / 重置统计时刻），与游戏内战斗统计的 session 计时对齐，
+//       combatState.startedAt 作为兜底；旧版用 DOM 文本猜时长，容易抓错导致秒伤不对；
+//    ② 伤害改用游戏内战斗统计的“有效伤害”（effective = amount - overflow），不再把溢出/过量算进秒伤，
+//       并新增“伤害含溢出”开关可切回原始口径；
+//    ③ 按 tick seq 去重、摄入 CombatPersonalProgress.events、修正怪物 spell/damage 被误记为自身输出的问题；
+//    ④ 显示内容支持“极简/标准/完整/收益/自定义”预设与 8 个分区单独勾选；
+//    ⑤ 顶部紧凑战斗条新增面板按钮 ▤、油猴菜单开关与设置页开关，不必再找设置入口。
+(function () {
+  "use strict";
+  const RS = "\x1e";
+  const POS_KEY = "fi-combat-hud-pos";
+  const HIDE_KEY = "fi-combat-hud-hidden";
+  const win = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+  const NativeWS = win.WebSocket;
+  const wrapped = typeof WeakSet === "function" ? new WeakSet() : null;
+  const COMBAT_TYPE_CN = {
+    Endurance: "耐力",
+    Strength: "力量",
+    Agility: "敏捷",
+    Intelligence: "智力",
+    Defense: "防御",
+    Melee: "近战",
+    Ranged: "远程",
+    Magic: "魔法",
+  };
+  const COMBAT_CN_TYPE = Object.fromEntries(
+    Object.entries(COMBAT_TYPE_CN).map(([k, v]) => [v, k])
+  );
+  const SLOT_CHAR = "\uFFFC";
+  // ============ v5.0.0 保持活跃（参考 FishIdle HUD 1.0.0） ============
+  // 游戏在页面 hidden 时会暂停结算；这里把 visibilitychange 事件里的 document.hidden /
+  // visibilityState 伪装成可见，让后台战斗继续跑。必须在 document-start 就安装拦截器。
+  const KA_LS = "fi-combat-keepalive";
+  const keepAlive = {
+    on: (() => {
+      try {
+        return localStorage.getItem(KA_LS) === "1";
+      } catch (_) {
+        return false;
+      }
+    })(),
+    installed: false,
+  };
+  const wrappedVis = new Map();
+  function withSpoofedVisibility(fn) {
+    const props = [["hidden", false], ["visibilityState", "visible"]];
+    try {
+      for (const [p, v] of props) Object.defineProperty(document, p, { get: () => v, configurable: true });
+      return fn();
+    } finally {
+      for (const [p] of props) {
+        try {
+          delete document[p];
+        } catch (_) {}
+      }
+    }
+  }
+  function installVisibilityInterceptor() {
+    if (keepAlive.installed) return;
+    keepAlive.installed = true;
+    const origAdd = document.addEventListener.bind(document);
+    const origRemove = document.removeEventListener.bind(document);
+    document.addEventListener = function (type, listener, options) {
+      if (type === "visibilitychange" && typeof listener === "function") {
+        const wrappedListener = function (...args) {
+          if (!keepAlive.on || !document.hidden) return listener.apply(this, args);
+          return withSpoofedVisibility(() => listener.apply(this, args));
+        };
+        wrappedVis.set(listener, wrappedListener);
+        return origAdd(type, wrappedListener, options);
+      }
+      return origAdd(type, listener, options);
+    };
+    document.removeEventListener = function (type, listener, options) {
+      if (type === "visibilitychange" && wrappedVis.has(listener)) {
+        const wrappedListener = wrappedVis.get(listener);
+        wrappedVis.delete(listener);
+        return origRemove(type, wrappedListener, options);
+      }
+      return origRemove(type, listener, options);
+    };
+  }
+  installVisibilityInterceptor();
+  function reportVisibility() {
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+    } catch (_) {}
+  }
+  function setKeepAlive(on) {
+    keepAlive.on = !!on;
+    try {
+      localStorage.setItem(KA_LS, keepAlive.on ? "1" : "0");
+    } catch (_) {}
+    reportVisibility();
+    syncKeepAliveUi();
+  }
+  const REPEAT_SVG = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" aria-hidden="true">
+      <path d="M17 1l4 4-4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M3 11V9a4 4 0 0 1 4-4h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M7 23l-4-4 4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M21 13v2a4 4 0 0 1-4 4H3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`;
+  // ============ v4.4.0 MessagePack（SignalR messagepack 协议）编解码 ============
+  // 游戏 /hubs/game 现在使用 messagepack 二进制协议，一帧的格式是：
+  //   varint 长度前缀 + msgpack([type, headers, invocationId, target, arguments, streamIds])
+  // 旧脚本按 \x1e 分隔的 JSON 文本帧解析，所以一条消息都读不到。这里内置最小实现，
+  // 覆盖战斗数据用到的全部类型（含 .NET DateTime 的 ext -1 时间戳）。
+  const MP = (() => {
+    const textDecoder = typeof TextDecoder === "function" ? new TextDecoder("utf-8") : null;
+    const textEncoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+    const scratch = new DataView(new ArrayBuffer(8));
+
+    function readStr(bytes, p, n) {
+      if (!n) return "";
+      const slice = bytes.subarray(p, p + n);
+      if (textDecoder) return textDecoder.decode(slice);
+      let s = "";
+      for (let i = 0; i < slice.length; i++) s += String.fromCharCode(slice[i]);
+      try {
+        return decodeURIComponent(escape(s));
+      } catch (_) {
+        return s;
+      }
+    }
+    function readU64(dv, p, signed) {
+      const hi = signed ? dv.getInt32(p) : dv.getUint32(p);
+      const lo = dv.getUint32(p + 4);
+      return hi * 4294967296 + lo;
+    }
+    function readExt(dv, p, n, type) {
+      if (type === -1) {
+        try {
+          if (n === 4) return new Date(dv.getUint32(p) * 1000);
+          if (n === 8) {
+            const hi = dv.getUint32(p);
+            const lo = dv.getUint32(p + 4);
+            const nano = hi >>> 2; // 高 30 位：纳秒
+            const sec = (hi & 0x3) * 4294967296 + lo; // 低 34 位：秒
+            return new Date(sec * 1000 + Math.floor(nano / 1e6));
+          }
+          if (n === 12) {
+            const nano = dv.getUint32(p);
+            const sec = readU64(dv, p + 4, true);
+            return new Date(sec * 1000 + Math.floor(nano / 1e6));
+          }
+        } catch (_) {}
+      }
+      return { __extType: type, length: n };
+    }
+    function readArray(bytes, dv, p, n) {
+      const arr = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const r = readValue(bytes, dv, p);
+        arr[i] = r[0];
+        p = r[1];
+      }
+      return [arr, p];
+    }
+    function readMap(bytes, dv, p, n) {
+      const obj = {};
+      for (let i = 0; i < n; i++) {
+        const k = readValue(bytes, dv, p);
+        const v = readValue(bytes, dv, k[1]);
+        obj[k[0]] = v[0];
+        p = v[1];
+      }
+      return [obj, p];
+    }
+    function readValue(bytes, dv, p) {
+      const b = bytes[p];
+      p += 1;
+      if (b <= 0x7f) return [b, p];
+      if (b >= 0xe0) return [b - 0x100, p];
+      if (b >= 0xa0 && b <= 0xbf) {
+        const n = b & 0x1f;
+        return [readStr(bytes, p, n), p + n];
+      }
+      if (b >= 0x90 && b <= 0x9f) return readArray(bytes, dv, p, b & 0x0f);
+      if (b >= 0x80 && b <= 0x8f) return readMap(bytes, dv, p, b & 0x0f);
+      switch (b) {
+        case 0xc0: return [null, p];
+        case 0xc2: return [false, p];
+        case 0xc3: return [true, p];
+        case 0xc4: { const n = bytes[p]; return [bytes.subarray(p + 1, p + 1 + n), p + 1 + n]; }
+        case 0xc5: { const n = dv.getUint16(p); return [bytes.subarray(p + 2, p + 2 + n), p + 2 + n]; }
+        case 0xc6: { const n = dv.getUint32(p); return [bytes.subarray(p + 4, p + 4 + n), p + 4 + n]; }
+        case 0xc7: { const n = bytes[p]; return [readExt(dv, p + 2, n, dv.getInt8(p + 1)), p + 2 + n]; }
+        case 0xc8: { const n = dv.getUint16(p); return [readExt(dv, p + 3, n, dv.getInt8(p + 2)), p + 3 + n]; }
+        case 0xc9: { const n = dv.getUint32(p); return [readExt(dv, p + 5, n, dv.getInt8(p + 4)), p + 5 + n]; }
+        case 0xca: return [dv.getFloat32(p), p + 4];
+        case 0xcb: return [dv.getFloat64(p), p + 8];
+        case 0xcc: return [bytes[p], p + 1];
+        case 0xcd: return [dv.getUint16(p), p + 2];
+        case 0xce: return [dv.getUint32(p), p + 4];
+        case 0xcf: return [readU64(dv, p, false), p + 8];
+        case 0xd0: return [dv.getInt8(p), p + 1];
+        case 0xd1: return [dv.getInt16(p), p + 2];
+        case 0xd2: return [dv.getInt32(p), p + 4];
+        case 0xd3: return [readU64(dv, p, true), p + 8];
+        case 0xd4: return [readExt(dv, p + 1, 1, dv.getInt8(p)), p + 2];
+        case 0xd5: return [readExt(dv, p + 1, 2, dv.getInt8(p)), p + 3];
+        case 0xd6: return [readExt(dv, p + 1, 4, dv.getInt8(p)), p + 5];
+        case 0xd7: return [readExt(dv, p + 1, 8, dv.getInt8(p)), p + 9];
+        case 0xd8: return [readExt(dv, p + 1, 16, dv.getInt8(p)), p + 17];
+        case 0xd9: { const n = bytes[p]; return [readStr(bytes, p + 1, n), p + 1 + n]; }
+        case 0xda: { const n = dv.getUint16(p); return [readStr(bytes, p + 2, n), p + 2 + n]; }
+        case 0xdb: { const n = dv.getUint32(p); return [readStr(bytes, p + 4, n), p + 4 + n]; }
+        case 0xdc: { const n = dv.getUint16(p); return readArray(bytes, dv, p + 2, n); }
+        case 0xdd: { const n = dv.getUint32(p); return readArray(bytes, dv, p + 4, n); }
+        case 0xde: { const n = dv.getUint16(p); return readMap(bytes, dv, p + 2, n); }
+        case 0xdf: { const n = dv.getUint32(p); return readMap(bytes, dv, p + 4, n); }
+        default: throw new Error("msgpack 无法识别的类型 0x" + b.toString(16));
+      }
+    }
+    function Writer() {
+      this.buf = new Uint8Array(512);
+      this.len = 0;
+    }
+    Writer.prototype.grow = function (need) {
+      if (this.len + need <= this.buf.length) return;
+      let cap = this.buf.length * 2;
+      while (cap < this.len + need) cap *= 2;
+      const next = new Uint8Array(cap);
+      next.set(this.buf.subarray(0, this.len));
+      this.buf = next;
+    };
+    Writer.prototype.b = function (v) {
+      this.grow(1);
+      this.buf[this.len++] = v & 0xff;
+    };
+    Writer.prototype.raw = function (arr) {
+      this.grow(arr.length);
+      this.buf.set(arr, this.len);
+      this.len += arr.length;
+    };
+    Writer.prototype.u16 = function (v) {
+      this.b(v >>> 8);
+      this.b(v);
+    };
+    Writer.prototype.u32 = function (v) {
+      this.b(v >>> 24);
+      this.b(v >>> 16);
+      this.b(v >>> 8);
+      this.b(v);
+    };
+    Writer.prototype.u64 = function (v) {
+      this.u32(Math.floor(v / 4294967296) >>> 0);
+      this.u32(v >>> 0);
+    };
+    function legacyUtf8(s) {
+      const out = [];
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+        else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+          const cp = 0x10000 + ((c - 0xd800) << 10) + (s.charCodeAt(++i) - 0xdc00);
+          out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        } else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+      return new Uint8Array(out);
+    }
+    function writeStr(w, s) {
+      const bytes = textEncoder ? textEncoder.encode(s) : legacyUtf8(s);
+      const n = bytes.length;
+      if (n < 32) w.b(0xa0 | n);
+      else if (n < 256) {
+        w.b(0xd9);
+        w.b(n);
+      } else if (n < 65536) {
+        w.b(0xda);
+        w.u16(n);
+      } else {
+        w.b(0xdb);
+        w.u32(n);
+      }
+      w.raw(bytes);
+    }
+    function writeNum(w, v) {
+      if (!Number.isFinite(v)) {
+        w.b(0xc0); // msgpack 没有 NaN/Infinity，退化为 nil
+        return;
+      }
+      if (Number.isInteger(v)) {
+        if (v >= 0 && v <= 0x7f) return void w.b(v);
+        if (v < 0 && v >= -32) return void w.b(v & 0xff);
+        if (v >= 0) {
+          if (v <= 0xff) return void (w.b(0xcc), w.b(v));
+          if (v <= 0xffff) return void (w.b(0xcd), w.u16(v));
+          if (v <= 0xffffffff) return void (w.b(0xce), w.u32(v));
+          if (v <= 9007199254740991) return void (w.b(0xcf), w.u64(v));
+        } else {
+          if (v >= -0x80) return void (w.b(0xd0), w.b(v));
+          if (v >= -0x8000) return void (w.b(0xd1), w.b((v >>> 8) & 0xff), w.b(v));
+          if (v >= -0x80000000) return void (w.b(0xd2), w.u32(v >>> 0));
+        }
+      }
+      w.b(0xcb);
+      scratch.setFloat64(0, v);
+      for (let i = 0; i < 8; i++) w.b(scratch.getUint8(i));
+    }
+    function writeValue(w, value) {
+      if (value == null) return void w.b(0xc0);
+      const type = typeof value;
+      if (type === "boolean") return void w.b(value ? 0xc3 : 0xc2);
+      if (type === "number") return writeNum(w, value);
+      if (type === "bigint") return writeNum(w, Number(value));
+      if (type === "string") return writeStr(w, value);
+      if (value instanceof Date) {
+        const ms = value.getTime();
+        const sec = Math.floor(ms / 1000);
+        w.b(0xc7); // ext8
+        w.b(12);
+        w.b(0xff); // 时间戳 ext 类型 -1
+        w.u32(Math.round((ms - sec * 1000) * 1e6));
+        w.u64(sec);
+        return;
+      }
+      if (value instanceof Uint8Array) {
+        const n = value.length;
+        if (n < 256) {
+          w.b(0xc4);
+          w.b(n);
+        } else if (n < 65536) {
+          w.b(0xc5);
+          w.u16(n);
+        } else {
+          w.b(0xc6);
+          w.u32(n);
+        }
+        w.raw(value);
+        return;
+      }
+      if (Array.isArray(value)) {
+        const n = value.length;
+        if (n < 16) w.b(0x90 | n);
+        else if (n < 65536) {
+          w.b(0xdc);
+          w.u16(n);
+        } else {
+          w.b(0xdd);
+          w.u32(n);
+        }
+        for (let i = 0; i < n; i++) writeValue(w, value[i]);
+        return;
+      }
+      if (type === "object") {
+        const keys = Object.keys(value);
+        const n = keys.length;
+        if (n < 16) w.b(0x80 | n);
+        else if (n < 65536) {
+          w.b(0xde);
+          w.u16(n);
+        } else {
+          w.b(0xdf);
+          w.u32(n);
+        }
+        for (let i = 0; i < n; i++) {
+          writeStr(w, keys[i]);
+          writeValue(w, value[keys[i]]);
+        }
+        return;
+      }
+      w.b(0xc0);
+    }
+    // 按 SignalR messagepack 协议切帧：varint 长度前缀 + 一条 msgpack 消息
+    function decodeFrames(bytes) {
+      const out = [];
+      if (!bytes || !bytes.length) return out;
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      let p = 0;
+      while (p < bytes.length) {
+        let len = 0;
+        let shift = 0;
+        let byte = 0;
+        do {
+          if (p >= bytes.length) return out;
+          byte = bytes[p++];
+          len |= (byte & 0x7f) << shift;
+          shift += 7;
+          if (shift > 28 && (byte & 0x80)) return out; // 长度非法
+        } while (byte & 0x80);
+        if (len <= 0 || p + len > bytes.length) return out; // 半包，等下一帧
+        try {
+          const r = readValue(bytes, dv, p);
+          if (r[0] !== undefined) out.push(r[0]);
+        } catch (_) {}
+        p += len;
+      }
+      return out;
+    }
+    function encodeFrame(value) {
+      const body = new Writer();
+      writeValue(body, value);
+      const head = new Writer();
+      let n = body.len;
+      do {
+        let b = n & 0x7f;
+        n = Math.floor(n / 128);
+        if (n > 0) b |= 0x80;
+        head.b(b);
+      } while (n > 0);
+      head.raw(body.buf.subarray(0, body.len));
+      return head.buf.slice(0, head.len);
+    }
+    return {
+      decodeFrames,
+      encodeFrame,
+      readValue,
+      writeValue,
+    };
+  })();
+  // 键名风格：游戏协议把收到的字段首字母小写（camelCase）、发送前首字母大写（PascalCase）来对齐 .NET 端。
+  function firstLower(key) {
+    return key ? key.charAt(0).toLowerCase() + key.slice(1) : key;
+  }
+  function firstUpper(key) {
+    return key ? key.charAt(0).toUpperCase() + key.slice(1) : key;
+  }
+  function mapKeys(value, fn) {
+    if (typeof value !== "object" || !value) return value;
+    if (value instanceof Uint8Array || value instanceof ArrayBuffer || value instanceof Date) return value;
+    if (Array.isArray(value)) return value.map((item) => mapKeys(item, fn));
+    const out = {};
+    Object.keys(value).forEach((key) => {
+      out[fn(key)] = mapKeys(value[key], fn);
+    });
+    return out;
+  }
+  function camelize(value) {
+    return mapKeys(value, firstLower);
+  }
+  function pascalize(value) {
+    return mapKeys(value, firstUpper);
+  }
+  // 把 messagepack 数组还原成与旧 JSON 协议一致的 hub 消息对象
+  function hubMessageOf(raw) {
+    if (typeof raw === "string") {
+      try {
+        return JSON.parse(raw);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (!Array.isArray(raw) || !raw.length) return null;
+    const type = raw[0];
+    if (type === 1) {
+      return {
+        type: 1,
+        headers: raw[1] || {},
+        invocationId: raw[2] ?? null,
+        target: raw[3],
+        arguments: Array.isArray(raw[4]) ? raw[4].map(camelize) : [],
+      };
+    }
+    if (type === 2) return { type: 2, invocationId: raw[2], item: camelize(raw[3]) };
+    if (type === 3) {
+      if (raw[3] === 1) return { type: 3, invocationId: raw[2], error: raw[4] };
+      if (raw[3] === 3) return { type: 3, invocationId: raw[2], result: camelize(raw[4]) };
+      return { type: 3, invocationId: raw[2] };
+    }
+    if (type === 6) return { type: 6 };
+    if (type === 7) return { type: 7, error: raw[1], allowReconnect: raw[2] };
+    return { type };
+  }
+  const state = {
+    ws: null,
+    hudPos: loadHudPos(),
+    hudHidden: loadHudHidden(),
+    combat: emptyCombat(false),
+    chat: { world: [], trade: [], guild: [], party: [], whisper: [] },
+    lastRepeatAt: 0,
+    lastGold: 0, // v4.2.0 全职业：任何时刻都记录最近一次已知总金币，作为本场分均金币的基准
+    potions: { slots: [], watch: {} },
+    bootAt: Date.now(), // v4.4.0 连接诊断
+    hubFrameAt: 0, // v4.4.0 最近一次收到 /hubs/game 数据帧的时间
+    authFailAt: 0, // v4.4.0 最近一次 negotiate 被拒（401/403）的时间
+    authStatus: 0, // v4.4.0 被拒的状态码
+    authWarned: false,
+  };
+  let DEBUG = false; // v4.3.0 调试模式：油猴菜单切换，控制台输出收到的消息
+  try {
+    DEBUG = localStorage.getItem("fi-combat-debug") === "1";
+  } catch (_) {}
+  // 注册油猴菜单命令
+  if (typeof GM_registerMenuCommand === "function") {
+    GM_registerMenuCommand("显示/隐藏战斗统计浮窗", () => {
+      saveHudHidden(!state.hudHidden);
+      applyHudHidden();
+    });
+    GM_registerMenuCommand("调试模式（控制台日志）", () => {
+      DEBUG = !DEBUG;
+      try {
+        localStorage.setItem("fi-combat-debug", DEBUG ? "1" : "0");
+      } catch (_) {}
+      console.log("[FishIdle战斗] 调试模式：" + (DEBUG ? "开" : "关"));
+    });
+    // v5.0.0：保持活跃（后台继续结算）
+    GM_registerMenuCommand("保持活跃：开/关（后台继续战斗）", () => {
+      setKeepAlive(!keepAlive.on);
+      console.log("[FishIdle战斗] 保持活跃：" + (keepAlive.on ? "开" : "关"));
+    });
+  }
+  try {
+    hookWebSocket();
+  } catch (err) {
+    console.error("[FishIdle战斗] WebSocket 挂钩失败", err);
+  }
+  watchNegotiate(); // v4.4.0：监听 negotiate 返回码，401/403 时给出明确提示
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.1.0 · messagepack 协议 · HUD 面板）", location.href);
+  function emptyCombat(active) {
+    return {
+      active,
+      startedAt: active ? Date.now() : 0,
+      resetAt: 0,
+      dealt: 0,
+      taken: 0,
+      healed: 0,
+      gold: 0,
+      startGold: 0,       // 战斗开始时的总金币
+      currentGold: 0,     // 当前总金币
+      deaths: 0,
+      lastDeathAt: 0,
+      xp: 0,
+      xpSeen: {},
+      xpByType: {},
+      xpRemain: {},
+      fighters: {},
+      order: [],
+      hitMonsters: {},
+      hitStats: {},
+      seenSeq: new Set(), // v5.1.0：按服务端 tick seq 去重，防止重复帧把伤害算两遍
+      endedElapsed: null, // v5.1.0：结束瞬间按游戏 startedAt 冻结的时长，用于“上一场”
+      elapsedSec: 0, // v5.1.0：本轮有效时长缓存（combatRate 统一使用）
+    };
+  }
+  // v4.4.0：文本帧（握手、以及万一游戏回退到 JSON 协议）与二进制帧（messagepack）都能解析
+  function parseFrames(raw) {
+    if (raw == null) return [];
+    if (typeof raw === "string") return parseTextFrames(raw);
+    if (raw instanceof Uint8Array) return parseBinaryFrames(raw);
+    if (typeof ArrayBuffer !== "undefined" && raw instanceof ArrayBuffer) {
+      return parseBinaryFrames(new Uint8Array(raw));
+    }
+    return [];
+  }
+  function parseTextFrames(raw) {
+    const out = [];
+    String(raw)
+      .split(RS)
+      .forEach((chunk) => {
+        const text = chunk.trim();
+        if (!text || text === "{}" || text.charCodeAt(0) === 0) return;
+        try {
+          out.push(JSON.parse(text));
+        } catch (_) {}
+      });
+    return out;
+  }
+  function parseBinaryFrames(bytes) {
+    return MP.decodeFrames(bytes)
+      .map(hubMessageOf)
+      .filter(Boolean);
+  }
+  function pick(obj, ...keys) {
+    if (!obj) return null;
+    for (const key of keys) {
+      if (obj[key] != null && obj[key] !== "") return obj[key];
+    }
+    return null;
+  }
+  function kindOf(actor) {
+    return String(pick(actor, "kind", "Kind") || "").toLowerCase();
+  }
+  function loadHudPos() {
+    try {
+      const raw = localStorage.getItem(POS_KEY);
+      if (!raw) return null;
+      const p = JSON.parse(raw);
+      if (typeof p.x === "number" && typeof p.y === "number") return p;
+    } catch (_) {}
+    return null;
+  }
+  function saveHudPos(x, y) {
+    state.hudPos = { x, y };
+    try {
+      localStorage.setItem(POS_KEY, JSON.stringify(state.hudPos));
+    } catch (_) {}
+  }
+  function loadHudHidden() {
+    try {
+      return localStorage.getItem(HIDE_KEY) === "1";
+    } catch (_) {
+      return false;
+    }
+  }
+  function saveHudHidden(v) {
+    state.hudHidden = !!v;
+    try {
+      localStorage.setItem(HIDE_KEY, state.hudHidden ? "1" : "0");
+    } catch (_) {}
+  }
+  function applyHudHidden(hud) {
+    applyPanelHidden(); // v5.0.0：HUD 面板与旧版战斗条共用同一份显隐状态
+    hud = hud || document.getElementById("fi-combat-hud");
+    if (!hud) return;
+    const hidden = !!state.hudHidden;
+    const blocks = hud.querySelector(".fi-blocks");
+    const restore = hud.querySelector(".fi-restore");
+    if (blocks) blocks.style.display = hidden ? "none" : "";
+    if (restore) restore.style.display = hidden ? "" : "none";
+    hud.style.pointerEvents = hidden ? "none" : "";
+    if (restore) restore.style.pointerEvents = "auto";
+    hud.style.background = hidden ? "none" : "";
+    hud.style.border = hidden ? "none" : "";
+    hud.style.padding = hidden ? "0" : "";
+  }
+  // ---- v4.4.0 连接/登录诊断：negotiate 被拒时给出明确原因 ----
+  function noteAuthProblem(status) {
+    state.authFailAt = Date.now();
+    state.authStatus = status;
+    if (!state.authWarned) {
+      state.authWarned = true;
+      console.warn(
+        `[FishIdle战斗] /hubs/game/negotiate 返回 ${status}：登录状态可能已失效（accessToken 过期、被顶号或系统时间不对），` +
+          `游戏本身也连不上中继。请先刷新页面；仍然 401 就退出账号重新登录。脚本在此期间收不到任何战斗数据。`
+      );
+    }
+    paintIdleHud();
+  }
+  function noteAuthOk() {
+    state.authFailAt = 0;
+    state.authStatus = 0;
+  }
+  function watchNegotiate() {
+    const orig = win.fetch;
+    if (typeof orig !== "function" || orig.__fiNegotiateWatched) return;
+    const patched = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const promise = orig.apply(this, arguments);
+      if (String(url).indexOf("/hubs/game/negotiate") >= 0 && promise && typeof promise.then === "function") {
+        promise
+          .then((res) => {
+            if (!res) return;
+            if (res.status === 401 || res.status === 403) noteAuthProblem(res.status);
+            else if (res.ok) noteAuthOk();
+          })
+          .catch(() => {});
+      }
+      return promise;
+    };
+    patched.__fiNegotiateWatched = true;
+    try {
+      win.fetch = patched;
+    } catch (_) {}
+  }
+  function idleHudText() {
+    if (state.authFailAt && Date.now() - state.authFailAt < 300000) {
+      return `未连接：登录状态被拒（HTTP ${state.authStatus}）· 请刷新页面或重新登录`;
+    }
+    if (!state.hubFrameAt && Date.now() - state.bootAt > 15000) {
+      return "等待连接游戏服务器…（若一直如此，请刷新页面）";
+    }
+    return "等待战斗…";
+  }
+  function clearIdleHud(wrap) {
+    const idle = wrap && wrap.querySelector(".fi-idle");
+    if (idle) idle.remove();
+  }
+  function paintIdleHud(hud) {
+    // v5.0.0：旧版顶部战斗条关闭时，空闲/连接提示交给 HUD 面板显示
+    if (!HUD_MODULES.legacyBar) {
+      hideLegacyHud();
+      if (HUD_MODULES.panel) updateCombatPanel();
+      return;
+    }
+    hud = hud || document.getElementById("fi-combat-hud");
+    if (!hud) {
+      // v4.4.0：没有连接数据也没有故障时不主动建浮窗，避免影响正常浏览；
+      // 但一旦登录被拒（401），即使还没开战也要把提示显示出来。
+      if (!state.hubFrameAt && !state.authFailAt) return;
+      hud = ensureHud();
+      if (!hud) return;
+    }
+    const wrap = hud.querySelector(".fi-blocks");
+    if (!wrap) return;
+    const text = idleHudText();
+    let idle = wrap.querySelector(".fi-idle");
+    if (!idle) {
+      idle = document.createElement("div");
+      idle.className = "fi-idle";
+    }
+    // 未开战时不要把上一场的统计块留在浮窗上
+    wrap.querySelectorAll(".fi-block").forEach((node) => node.remove());
+    if (idle.parentNode !== wrap) wrap.appendChild(idle);
+    if (idle.textContent !== text) idle.textContent = text;
+    applyHudHidden(hud);
+  }
+  // ---- v4.3.0 经验读取增强 ----
+  function xpTotalOf(row) {
+    const v = pick(
+      row,
+      "totalExp", "TotalExp",
+      "totalExperience", "TotalExperience",
+      "cumulativeExp", "CumulativeExp",
+      "exp", "Exp",
+      "experience", "Experience"
+    );
+    return Number(v ?? 0);
+  }
+  function isOtherOwner(owner, self) {
+    if (owner == null || owner === 0 || owner === "") return false;
+    const o = String(owner);
+    const s = String(self || "");
+    if (o === s) return false;
+    // 双方都是纯数字且不同 → 确属他人，跳过
+    if (/^\d+$/.test(o) && /^\d+$/.test(s)) return true;
+    // 其余情况（如消息里是 GUID、URL 里是数字，ID 体系不一致）无法确认归属，宁多勿漏，不跳过
+    return false;
+  }
+  function skillRowsFrom(obj) {
+    if (!obj || typeof obj !== "object") return null;
+    const cands = [
+      obj.combatSkills, obj.CombatSkills,
+      obj.skills, obj.Skills,
+      obj.combatSkillProgress, obj.CombatSkillProgress,
+      obj.skillProgress, obj.SkillProgress,
+      obj.progress, obj.Progress,
+    ];
+    for (const c of cands) {
+      if (!Array.isArray(c) || !c.length) continue;
+      const first = c[0];
+      if (typeof first !== "object" || !first) continue;
+      const hasType = pick(first, "combatSkillType", "CombatSkillType", "skillType", "SkillType");
+      const hasXp = pick(
+        first,
+        "totalExp", "TotalExp", "experience", "Experience",
+        "exp", "Exp", "nextLevelExp", "NextLevelExp"
+      );
+      if (hasType || hasXp) return c;
+    }
+    return null;
+  }
+  function maybeIngestSkillProgress(obj) {
+    const rows = skillRowsFrom(obj);
+    if (rows) processCombatSkills(rows);
+  }
+  function processCombatSkills(skills) {
+    if (!Array.isArray(skills)) return;
+    const self = String(characterId() || "");
+    let gained = 0;
+    skills.forEach((row) => {
+      if (!row || typeof row !== "object") return;
+      const owner = pick(row, "characterId", "CharacterId", "character", "Character");
+      if (isOtherOwner(owner, self)) return;
+      const id = pick(row, "combatSkillType", "CombatSkillType", "skillType", "SkillType");
+      if (!id) return;
+      const total = xpTotalOf(row);
+      const prev = state.combat.xpSeen[id];
+      if (prev != null && total > prev) {
+        const d = total - prev;
+        state.combat.xpByType[id] = (state.combat.xpByType[id] || 0) + d;
+        state.combat.xp += d;
+        gained += d;
+      }
+      state.combat.xpSeen[id] = total;
+      const cur = Number(pick(row, "experience", "Experience", "currentExp", "CurrentExp") ?? 0);
+      const need = Number(pick(row, "nextLevelExp", "NextLevelExp") ?? 0);
+      state.combat.xpRemain[id] = need > 0 ? Math.max(0, need - cur) : 0;
+    });
+    if (gained > 0) {
+      console.log(`[FishIdle战斗] 技能经验 +${gained}，总经验 ${state.combat.xp}`);
+      if (state.combat.active) renderCombatHud();
+    }
+  }
+  function processCurrencyUpdated(arg) {
+    if (!arg || arg.currencyType !== "Gold") return;
+    const amount = Number(arg.amount);
+    if (!Number.isFinite(amount)) return;
+    state.combat.currentGold = amount;
+    state.lastGold = amount; // v4.2.0 全职业：任何时刻都记住总金币
+    // 如果战斗刚开始，还没有记录起始金币，就立刻记录
+    if (state.combat.active && !state.combat.startGold) {
+      state.combat.startGold = amount;
+    }
+    // 本场金币 = 当前总金币 - 起始总金币（这是个人本场收益）
+    if (state.combat.startGold) {
+      state.combat.gold = Math.max(0, state.combat.currentGold - state.combat.startGold);
+    }
+    if (state.combat.active) renderCombatHud();
+  }
+  function handleIncoming(msg) {
+    if (!msg || msg.type !== 1 || !msg.target) return;
+    const arg = (msg.arguments && msg.arguments[0]) || null;
+    if (DEBUG) console.log("[FishIdle战斗][调试] 收到消息", msg.target, msg.target === "CombatTick" ? "" : arg);
+    if (msg.target === "CombatPersonalProgress") {
+      // v5.1.0：服务端会把一部分伤害事件放在 CombatPersonalProgress.events 里，
+      // 旧版只读了技能经验，导致总伤害/秒伤偏低；这里和游戏本体一样一并摄入。
+      if (state.combat.active && arg && !Array.isArray(arg)) {
+        const events = Array.isArray(arg.events) ? arg.events : Array.isArray(arg.Events) ? arg.Events : [];
+        events.forEach(ingestEvent);
+      }
+      const skills = Array.isArray(arg) ? arg : skillRowsFrom(arg);
+      if (skills) processCombatSkills(skills);
+      if (state.combat.active) {
+        renderCombatHud();
+        updateCombatPanel();
+      }
+      return;
+    }
+    if (msg.target === "CurrencyUpdated") {
+      processCurrencyUpdated(arg);
+      return;
+    }
+    if (msg.target === "CombatStarted") {
+      // v5.1.0：游戏自己的战斗统计在每次 CombatStarted 都会重新开始（beginSession），
+      // 旧版脚本只在“未激活”时开新场，跨场伤害会累计，导致秒伤越来越高。
+      const cdRaw = pick(arg, "countdownEndsAt", "CountdownEndsAt");
+      const cdMs = cdRaw ? new Date(cdRaw).getTime() : NaN;
+      if (!(Number.isFinite(cdMs) && cdMs > Date.now() + 500)) {
+        if (state.combat.active) resetCombatMeter();
+        else startCombatMeter();
+      }
+      syncPlayersFromArg(arg);
+      return;
+    }
+    if (msg.target === "CombatTick") {
+      onCombatTick(arg);
+      return;
+    }
+    if (msg.target === "PartyCombatState") {
+      if (arg && (arg.players || arg.Players)?.length) {
+        if (!state.combat.active) startCombatMeter();
+        syncPlayersFromArg(arg);
+        if (state.combat.active) renderCombatHud();
+      }
+      return;
+    }
+    // v4.2.0 全职业：EncounterEnded 也作为战斗结束信号，避免个别职业/场景收不到 CombatEnded
+    if (msg.target === "CombatEnded" || msg.target === "EncounterEnded") {
+      stopCombatMeter();
+      return;
+    }
+    if (msg.target === "CombatPotionSlotsUpdated") {
+      ingestPotionSlotsArg(arg);
+      if (state.combat.active) renderCombatHud();
+      return;
+    }
+    if (msg.target === "ChatHistory") {
+      ingestChatHistory(arg);
+      return;
+    }
+    if (msg.target === "ChatMessage") {
+      ingestChatMessage(arg);
+      return;
+    }
+    if (msg.target === "ChatMessageRecalled") {
+      markChatRecalled(arg);
+    }
+    // v4.3.0 兜底：任何消息里出现技能进度结构都尝试摄入（xpSeen 去重，不会重复计算）
+    if (msg.target !== "CombatPersonalProgress") maybeIngestSkillProgress(arg);
+  }
+  function sendHub(target, args) {
+    const ws = state.ws;
+    if (!ws || ws.readyState !== NativeWS.OPEN) return false;
+    try {
+      // v4.4.0：必须按 messagepack 协议编码发送，否则服务端解析不了（旧版发 JSON 文本会直接报错）
+      const payload = [1, {}, null, target, (args || []).map(pascalize), []];
+      ws.send(MP.encodeFrame(payload));
+      return true;
+    } catch (err) {
+      console.warn("[FishIdle战斗] 发送失败", err);
+      return false;
+    }
+  }
+  function handleOutgoing(msg) {
+    if (!msg || msg.type !== 1) return;
+    if (msg.target === "StopCombat" || msg.target === "CancelPartyCombat") stopCombatMeter();
+  }
+  function attachSocket(ws) {
+    if (!ws || (wrapped && wrapped.has(ws))) return;
+    if (wrapped) wrapped.add(ws);
+    state.ws = ws;
+    if (ws.readyState === NativeWS.OPEN) state.hubFrameAt = Date.now();
+    ws.addEventListener("open", () => {
+      state.hubFrameAt = Date.now();
+    });
+    ws.addEventListener("message", (ev) => {
+      state.hubFrameAt = Date.now(); // v4.4.0：能收到帧就说明连接是通的
+      const data = ev.data;
+      if (typeof Blob !== "undefined" && data instanceof Blob) {
+        data
+          .arrayBuffer()
+          .then((buf) => parseFrames(new Uint8Array(buf)).forEach(handleIncoming))
+          .catch(() => {});
+        return;
+      }
+      parseFrames(data).forEach(handleIncoming);
+    });
+    ws.addEventListener("close", () => {
+      if (state.ws === ws) state.ws = null;
+    });
+  }
+  function hookWebSocket() {
+    const origSend = NativeWS.prototype.send;
+    NativeWS.prototype.send = function (data) {
+      try {
+        if (String(this.url || "").includes("/hubs/game")) {
+          attachSocket(this);
+          parseFrames(data).forEach(handleOutgoing);
+        }
+      } catch (_) {}
+      return origSend.apply(this, arguments);
+    };
+    win.WebSocket = function (url, protocols) {
+      const ws = protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+      if (String(url).includes("/hubs/game")) attachSocket(ws);
+      return ws;
+    };
+    win.WebSocket.prototype = NativeWS.prototype;
+    win.WebSocket.CONNECTING = NativeWS.CONNECTING;
+    win.WebSocket.OPEN = NativeWS.OPEN;
+    win.WebSocket.CLOSING = NativeWS.CLOSING;
+    win.WebSocket.CLOSED = NativeWS.CLOSED;
+  }
+  function parseLogAmount(entry) {
+    const direct = pick(entry, "amount", "Amount", "value", "Value", "damage", "Damage", "heal", "Heal");
+    if (direct != null && Number(direct) > 0) return Number(direct);
+    const msg = String(pick(entry, "message", "Message") || "");
+    let best = 0;
+    const re = /(\d+(?:\.\d+)?)([KMB万亿])?/gi;
+    let m;
+    while ((m = re.exec(msg))) {
+      let n = Number(m[1]);
+      const u = (m[2] || "").toUpperCase();
+      if (u === "K") n *= 1e3;
+      else if (u === "M") n *= 1e6;
+      else if (u === "B") n *= 1e9;
+      else if (u === "万") n *= 1e4;
+      else if (u === "亿") n *= 1e8;
+      if (n > best) best = n;
+    }
+    return best;
+  }
+  function eventList(arg) {
+    if (!arg) return [];
+    const events = arg.events || arg.Events;
+    if (Array.isArray(events)) return events;
+    const log = arg.log || arg.Log;
+    return Array.isArray(log) ? log : [];
+  }
+  function startCombatMeter() {
+    if (state.combat.active) {
+      renderCombatHud();
+      return;
+    }
+    state.combat = emptyCombat(true);
+    state.combat.resetAt = Date.now(); // v5.1.0：本轮统计起点，避免游戏 combatState 尚未刷新时用旧 startedAt 算秒伤
+    // v4.2.0 全职业：用最近一次已知总金币作为本场基准，避免战斗内迟迟不来 CurrencyUpdated 时“分均金币”恒为 0
+    state.combat.startGold = state.lastGold || 0;
+    state.combat.currentGold = state.lastGold || 0;
+    state.potions.watch = {};
+    ensureFighter(characterId(), "");
+    fetchPotionSlots(true);
+    renderCombatHud();
+    updateCombatPanel(); // v5.0.0：HUD 面板立即进入战斗态
+  }
+  function stopCombatMeter() {
+    if (!state.combat.active) return;
+    const endedAt = Date.now();
+    const snap = gameCombatSnapshot();
+    const startedMs = parseStartedMs(snap);
+    state.combat.endedElapsed = state.combat.resetAt
+      ? Math.max(1, (endedAt - state.combat.resetAt) / 1000)
+      : Number.isFinite(startedMs)
+        ? Math.max(1, (endedAt - startedMs) / 1000)
+        : null;
+    state.combat.active = false;
+    state.combat.endedAt = endedAt; // v5.0.0：记录结束时间，HUD 面板展示“上一场”
+    const hud = document.getElementById("fi-combat-hud");
+    if (hud) paintIdleHud(hud);
+    document.getElementById("fi-hit-rate")?.remove();
+    document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel();
+  }
+  function resetCombatMeter(e) {
+    e?.preventDefault();
+    e?.stopPropagation();
+    if (!state.combat.active) return;
+    const prevFighters = state.combat.fighters;
+    const prevOrder = state.combat.order.slice();
+    state.combat = emptyCombat(true);
+    state.combat.resetAt = Date.now();
+    // v4.2.0 全职业：重置后同样以最近一次总金币作为新基准
+    state.combat.startGold = state.lastGold || 0;
+    state.combat.currentGold = state.lastGold || 0;
+    state.combat.gold = 0;
+    prevOrder.forEach((id) => ensureFighter(id, prevFighters[id]?.name, prevFighters[id]?.type));
+    Object.values(state.potions.watch).forEach((w) => {
+      w.used = 0;
+      w.eta = 0;
+      w.calcAt = 0;
+    });
+    renderCombatHud();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel(); // v5.0.0：重置后 HUD 立即刷新
+  }
+  function characterId() {
+    const url = state.ws?.url || "";
+    const fromWs = String(url).match(/characterId=([^&]+)/i);
+    if (fromWs) return decodeURIComponent(fromWs[1]);
+    const fromPath = location.pathname.match(/\/game\/(\d+)/);
+    return fromPath ? fromPath[1] : null;
+  }
+  function ingestPotionSlotsArg(arg) {
+    if (!arg) return;
+    const list = Array.isArray(arg)
+      ? arg
+      : arg.slots || arg.Slots || arg.items || arg.Items || [];
+    if (!Array.isArray(list)) return;
+    const now = Date.now();
+    const started = state.combat.startedAt || now;
+    list.forEach((raw) => {
+      const slot = normalizePotionSlot(raw);
+      if (!slot || slot.slotNumber == null) return;
+      let w = state.potions.watch[slot.slotNumber];
+      if (!w) {
+        w = state.potions.watch[slot.slotNumber] = { qty: slot.qty, used: 0, eta: 0, calcAt: 0 };
+      } else if (slot.qty < w.qty) {
+        w.used += w.qty - slot.qty;
+        w.qty = slot.qty;
+        const elapsed = Math.max((now - started) / 1000, 1);
+        if (w.used > 0) {
+          w.eta = slot.qty * (elapsed / w.used);
+          w.calcAt = now;
+        }
+      } else {
+        w.qty = slot.qty;
+      }
+    });
+    const next = list.map(normalizePotionSlot).filter(Boolean);
+    if (next.length) state.potions.slots = next;
+  }
+  function normalizePotionSlot(row) {
+    if (!row || typeof row !== "object") return null;
+    const qty = Number(pick(row, "inventoryQuantity", "InventoryQuantity", "quantity", "Quantity") ?? 0);
+    return {
+      slotNumber: pick(row, "slotNumber", "SlotNumber"),
+      name: String(pick(row, "itemName", "ItemName") || `槽${pick(row, "slotNumber", "SlotNumber") || ""}`),
+      qty,
+      unlocked: pick(row, "unlocked", "Unlocked") !== false,
+      itemId: pick(row, "itemId", "ItemId"),
+    };
+  }
+  function scrapeCombatPotionQty() {
+    const nodes = [...document.querySelectorAll(".combat-potion-slots .potion-slot")];
+    if (!nodes.length) return;
+    const named = state.potions.slots.filter((s) => s.itemId);
+    const qtys = [];
+    nodes.forEach((el) => {
+      const text = el.querySelector(".remaining-bottles")?.textContent || "";
+      const m = text.match(/×\s*([\d.]+)/);
+      if (m) qtys.push(Number(m[1]));
+    });
+    if (!qtys.length) return;
+    if (named.length) {
+      ingestPotionSlotsArg(named.map((s, i) => ({
+        slotNumber: s.slotNumber,
+        itemName: s.name,
+        itemId: s.itemId,
+        unlocked: s.unlocked,
+        inventoryQuantity: qtys[i] != null ? qtys[i] : s.qty,
+      })));
+      return;
+    }
+    ingestPotionSlotsArg(qtys.map((qty, i) => ({
+      slotNumber: i + 1,
+      itemName: `槽${i + 1}`,
+      itemId: i + 1,
+      unlocked: true,
+      inventoryQuantity: qty,
+    })));
+  }
+  let lastPotionFetchAt = 0;
+  async function fetchPotionSlots(force) {
+    const now = Date.now();
+    if (!force && now - lastPotionFetchAt < 2500) return;
+    lastPotionFetchAt = now;
+    const id = characterId();
+    const token = localStorage.getItem("accessToken");
+    if (!id || !token) return;
+    try {
+      const res = await fetch(`/api/characters/${id}/potion-slots/combat`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      ingestPotionSlotsArg(await res.json());
+      if (state.combat.active) renderCombatHud();
+    } catch (_) {}
+  }
+  function potionEta(slot) {
+    const w = state.potions.watch[slot.slotNumber];
+    if (!w || w.used <= 0 || !w.calcAt) return 0;
+    return Math.max(0, w.eta - (Date.now() - w.calcAt) / 1000);
+  }
+  function shortPotionName(name) {
+    return String(name || "")
+      .replace(/香煎|炙烤|药水/g, "")
+      .trim() || name;
+  }
+  function potionHudText() {
+    const parts = [];
+    state.potions.slots.forEach((slot) => {
+      if (!slot || !slot.itemId || !slot.unlocked) return;
+      if (slot.qty <= 0) return;
+      const w = state.potions.watch[slot.slotNumber];
+      const eta = potionEta(slot);
+      let bit = `${shortPotionName(slot.name)}×${slot.qty}`;
+      if (w && w.used > 0) bit += ` ${fmtEta(eta)}`;
+      parts.push(bit);
+    });
+    return parts.length ? `药 ${parts.join(" · ")}` : "";
+  }
+  function gameInCombatUi() {
+    if (document.querySelector(".combat-active-panel")) return true;
+    const btn = [...document.querySelectorAll(".skill-entry")].find((el) =>
+      (el.querySelector(".sk-name")?.textContent || "").trim() === "战斗区域"
+    );
+    if (!btn || !btn.querySelector(".sk-name")) return null;
+    return btn.textContent.includes("进行中");
+  }
+  function ensureFighter(id, name, type) {
+    if (id == null || id === "") return null;
+    const key = String(id);
+    let f = state.combat.fighters[key];
+    if (!f) {
+      f = state.combat.fighters[key] = {
+        id: key,
+        name: name || "",
+        type: type || "", // v4.2.0 全职业：记录职业/战斗类型，组队时在分块上显示
+        // v5.1.0：dealt/taken/healed 为「有效值」（与游戏内战斗统计一致，不含溢出/过量），
+        //         *Raw 为包含溢出的原始值，供“伤害含溢出”选项使用。
+        dealt: 0,
+        dealtRaw: 0,
+        taken: 0,
+        takenRaw: 0,
+        healed: 0,
+        healedRaw: 0,
+        overkill: 0,
+        deaths: 0,
+        lastDeathAt: 0,
+      };
+      state.combat.order.push(key);
+    } else {
+      if (name && f.name !== name) f.name = name;
+      if (type && f.type !== type) f.type = type;
+    }
+    return f;
+  }
+  function combatTypeOf(player) {
+    return pick(
+      player,
+      "combatType", "CombatType",
+      "class", "Class",
+      "className", "ClassName",
+      "playerClass", "PlayerClass"
+    );
+  }
+  function syncPlayersFromArg(arg) {
+    if (!arg) return;
+    let players = arg.players || arg.Players;
+    if (!Array.isArray(players)) {
+      const st = arg.state || arg.State;
+      players = st?.players || st?.Players;
+      if (!Array.isArray(players) && st?.player) players = [st.player];
+    }
+    if (!Array.isArray(players) && arg.player) players = [arg.player];
+    if (!Array.isArray(players)) return;
+    players.forEach((p) => {
+      ensureFighter(
+        pick(p, "characterId", "CharacterId", "id", "Id"),
+        pick(p, "name", "Name", "characterName", "CharacterName"),
+        combatTypeOf(p)
+      );
+    });
+  }
+  function actorId(obj) {
+    return pick(obj, "id", "Id", "characterId", "CharacterId");
+  }
+  function actorName(obj) {
+    return pick(obj, "name", "Name", "characterName", "CharacterName");
+  }
+  function noteFighterDeath(fighter) {
+    if (!fighter) return;
+    const now = Date.now();
+    if (now - (fighter.lastDeathAt || 0) < 2500) return;
+    fighter.lastDeathAt = now;
+    fighter.deaths += 1;
+  }
+  function noteDeath() {
+    const self = ensureFighter(characterId(), "");
+    noteFighterDeath(self);
+  }
+  function first2(text) {
+    const t = String(text || "").trim();
+    return t.slice(0, 2) || "??";
+  }
+  function isSelfActor(actor) {
+    const self = String(characterId() || "");
+    if (!self) return true;
+    const id = actorId(actor);
+    return id == null || String(id) === self;
+  }
+  function monsterListFrom(obj) {
+    if (!obj || typeof obj !== "object") return [];
+    const list = obj.monsters || obj.Monsters;
+    return Array.isArray(list) ? list : [];
+  }
+  function syncMonstersFromArg(arg) {
+    if (!arg) return;
+    const st = arg.state || arg.State;
+    const lists = [
+      monsterListFrom(arg),
+      monsterListFrom(st),
+      monsterListFrom(st?.combatState || st?.CombatState),
+    ];
+    lists.forEach((list) => {
+      list.forEach((m) => {
+        const name = String(pick(m, "name", "Name") || "").trim();
+        if (name) rememberMonster(name);
+      });
+    });
+    scrapeMonsterNames();
+  }
+  function scrapeMonsterNames() {
+    document.querySelectorAll(".combat-side--enemies .combat-member-card strong[title]").forEach((el) => {
+      const name = String(el.getAttribute("title") || el.textContent || "").trim();
+      if (name) rememberMonster(name);
+    });
+  }
+  function rememberMonster(name) {
+    if (!name) return;
+    if (!state.combat.hitMonsters[name]) state.combat.hitMonsters[name] = true;
+    ensureHitRow(name);
+  }
+  function isTickHitAbility(entry) {
+    const ability = pick(entry, "ability", "Ability") || {};
+    const kind = String(pick(ability, "kind", "Kind") || "").toLowerCase();
+    return kind !== "dot" && kind !== "detonate";
+  }
+  function ensureHitRow(monsterName) {
+    let row = state.combat.hitStats[monsterName];
+    if (!row) {
+      row = state.combat.hitStats[monsterName] = { hits: 0, misses: 0 };
+    }
+    return row;
+  }
+  function ingestHitChance(entry) {
+    const type = String(pick(entry, "type", "Type") || "");
+    if (type !== "hit" && type !== "miss") return;
+    const source = pick(entry, "source", "Source");
+    const target = pick(entry, "target", "Target");
+    if (kindOf(source) !== "player" || !isSelfActor(source)) return;
+    if (!isTickHitAbility(entry)) return;
+    const monsterName = String(actorName(target) || "").trim();
+    const targetKind = kindOf(target);
+    if (targetKind && targetKind !== "monster") return;
+    if (!monsterName) return;
+    rememberMonster(monsterName);
+    const row = ensureHitRow(monsterName);
+    if (type === "hit") row.hits += 1;
+    else row.misses += 1;
+  }
+  function hitRateLines() {
+    scrapeMonsterNames();
+    return Object.keys(state.combat.hitMonsters).map((monsterName) => {
+      const row = state.combat.hitStats[monsterName];
+      const hits = row?.hits || 0;
+      const misses = row?.misses || 0;
+      const n = hits + misses;
+      const pct = n > 0 ? Math.round((hits / n) * 100) : 0;
+      return `${first2(monsterName)}·${pct}%`;
+    });
+  }
+  function paintHitRatePanel() {
+    if (!state.combat.active) {
+      document.getElementById("fi-hit-rate")?.remove();
+      return;
+    }
+    injectStyle();
+    const cards = document.querySelectorAll(".combat-side--allies .combat-member-card");
+    const card = cards[cards.length - 1];
+    if (!card) {
+      document.getElementById("fi-hit-rate")?.remove();
+      return;
+    }
+    let panel = document.getElementById("fi-hit-rate");
+    if (!panel) {
+      panel = document.createElement("div");
+      panel.id = "fi-hit-rate";
+      document.body.appendChild(panel);
+    }
+    const lines = hitRateLines();
+    panel.textContent = "";
+    lines.forEach((text) => {
+      const line = document.createElement("div");
+      line.className = "fi-hit-line";
+      line.textContent = text;
+      panel.appendChild(line);
+    });
+    const rect = card.getBoundingClientRect();
+    panel.style.left = `${Math.round(rect.right + 8)}px`;
+    panel.style.top = `${Math.round(rect.top)}px`;
+  }
+  // v5.1.0：按游戏内战斗统计的口径取伤害。
+  // 游戏对 hit 事件使用 effective = amount - overflow（或服务端直接给的 effective），
+  // 溢出/过量部分只单独记 overkill，不计入 DPS。旧版脚本直接累加 amount，会高估秒伤。
+  function hitAmounts(entry) {
+    const parsed = parseLogAmount(entry);
+    const declared = Number(pick(entry, "amount", "Amount"));
+    const amount = Math.max(0, Number.isFinite(declared) ? declared : parsed);
+    const overflowRaw = Number(pick(entry, "overflow", "Overflow") ?? 0);
+    const overflow = Math.max(0, Math.min(Number.isFinite(overflowRaw) ? overflowRaw : 0, amount));
+    const effectiveRaw = pick(entry, "effective", "Effective");
+    const effective = effectiveRaw != null && Number.isFinite(Number(effectiveRaw))
+      ? Math.max(0, Number(effectiveRaw))
+      : Math.max(0, amount - overflow);
+    const overkillRaw = pick(entry, "overkill", "Overkill");
+    const overkill = overkillRaw != null && Number.isFinite(Number(overkillRaw))
+      ? Math.max(0, Number(overkillRaw))
+      : overflow;
+    return { amount, effective, overkill };
+  }
+  function healAmount(entry) {
+    const effectiveRaw = pick(entry, "effective", "Effective");
+    if (effectiveRaw != null && Number.isFinite(Number(effectiveRaw))) {
+      return Math.max(0, Number(effectiveRaw));
+    }
+    return Math.max(0, parseLogAmount(entry));
+  }
+  function ingestEvent(entry) {
+    const type = String(pick(entry, "type", "Type") || "");
+    const source = pick(entry, "source", "Source");
+    const target = pick(entry, "target", "Target");
+    const sourceKind = kindOf(source);
+    const targetKind = kindOf(target);
+    if (type === "hit" || type === "miss") ingestHitChance(entry);
+    if (type === "defeat") {
+      if (targetKind === "player") noteFighterDeath(ensureFighter(actorId(target), actorName(target), combatTypeOf(target)));
+      else noteDeath();
+      return;
+    }
+    if (type === "hit") {
+      const { amount, effective, overkill } = hitAmounts(entry);
+      if (amount <= 0 && effective <= 0) return;
+      if (sourceKind === "player") {
+        const f = ensureFighter(actorId(source), actorName(source), combatTypeOf(source));
+        if (f) {
+          f.dealt += effective;
+          f.dealtRaw += amount;
+          f.overkill += overkill;
+        }
+      }
+      if (targetKind === "player") {
+        const f = ensureFighter(actorId(target), actorName(target), combatTypeOf(target));
+        if (f) {
+          f.taken += effective;
+          f.takenRaw += amount;
+        }
+      }
+      return;
+    }
+    if (type === "heal") {
+      const amount = healAmount(entry);
+      if (amount > 0 && (sourceKind === "player" || !sourceKind)) {
+        const f = ensureFighter(actorId(source) ?? characterId(), actorName(source), combatTypeOf(source));
+        if (f) {
+          f.healed += amount;
+          f.healedRaw += amount;
+        }
+      }
+      return;
+    }
+    // 旧协议兜底类型：按 source/target 归属，避免把怪物的 spell/damage 算成自己的输出
+    if (type === "damage" || type === "spell" || type === "monsterDamage" || type === "monsterSpell") {
+      const { amount, effective } = hitAmounts(entry);
+      if (amount <= 0 && effective <= 0) return;
+      const monsterType = type === "monsterDamage" || type === "monsterSpell";
+      const srcKind = sourceKind || (monsterType ? "monster" : "");
+      if (srcKind === "player") {
+        const f = ensureFighter(actorId(source) ?? characterId(), actorName(source), combatTypeOf(source));
+        if (f) {
+          f.dealt += effective;
+          f.dealtRaw += amount;
+        }
+      }
+      if (targetKind === "player") {
+        const f = ensureFighter(actorId(target) ?? characterId(), actorName(target), combatTypeOf(target));
+        if (f) {
+          f.taken += effective;
+          f.takenRaw += amount;
+        }
+      } else if (srcKind === "monster") {
+        const f = ensureFighter(characterId(), "");
+        if (f) {
+          f.taken += effective;
+          f.takenRaw += amount;
+        }
+      } else if (!srcKind) {
+        const f = ensureFighter(characterId(), "");
+        if (f) {
+          f.dealt += effective;
+          f.dealtRaw += amount;
+        }
+      }
+    }
+  }
+  function onCombatTick(arg) {
+    if (!arg) return;
+    // v5.1.0：服务端 tick 带 seq，网络重发/乱序时同一帧会被收到多次；
+    // 游戏自己的战斗统计也按 seq 去重，这里保持一致，避免伤害翻倍。
+    if (typeof arg.seq === "number") {
+      if (!(state.combat.seenSeq instanceof Set)) state.combat.seenSeq = new Set();
+      const st = arg.state || arg.State;
+      const enc = arg.encounterId ?? arg.EncounterId ?? st?.encounterId ?? st?.EncounterId;
+      const key = enc != null ? `${enc}:${arg.seq}` : arg.seq;
+      if (state.combat.seenSeq.has(key)) return;
+      state.combat.seenSeq.add(key);
+      if (state.combat.seenSeq.size > 4000) state.combat.seenSeq.clear();
+    }
+    if (!state.combat.active) startCombatMeter();
+    syncPlayersFromArg(arg);
+    syncMonstersFromArg(arg);
+    eventList(arg).forEach(ingestEvent);
+    maybeIngestSkillProgress(arg); // v4.3.0 战斗 tick 里也可能带技能进度
+    const st = arg.state || arg.State;
+    if (st) {
+      maybeIngestSkillProgress(st);
+      if (pick(st, "deadUntil", "DeadUntil")) noteDeath();
+    }
+    const players = st?.players || arg.players || arg.Players || [];
+    if (Array.isArray(players)) {
+      players.forEach((p) => {
+        if (pick(p, "deadUntil", "DeadUntil")) {
+          noteFighterDeath(ensureFighter(
+            pick(p, "characterId", "CharacterId", "id", "Id"),
+            pick(p, "name", "Name"),
+            combatTypeOf(p)
+          ));
+        }
+      });
+    }
+    if (arg.encounterEnded || arg.EncounterEnded) {
+      stopCombatMeter();
+      return;
+    }
+    renderCombatHud();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel();
+  }
+  function combatRate(total) {
+    // v5.1.0：统一使用本轮渲染算好的有效时长（游戏 startedAt / 重置时刻），
+    // 不再直接用脚本 startedAt，避免重置或中途刷新后秒伤漂移。
+    const sec = Math.max(
+      Number.isFinite(state.combat.elapsedSec) && state.combat.elapsedSec > 0
+        ? state.combat.elapsedSec
+        : (Date.now() - (state.combat.resetAt || state.combat.startedAt)) / 1000,
+      1
+    );
+    return total / sec;
+  }
+  function applyHudPos(hud, pos) {
+    if (!pos) {
+      hud.style.left = "50%";
+      hud.style.top = "10px";
+      hud.style.transform = "translateX(-50%)";
+      return;
+    }
+    const w = hud.offsetWidth || 280;
+    const h = hud.offsetHeight || 40;
+    const x = Math.max(0, Math.min(window.innerWidth - w, pos.x));
+    const y = Math.max(0, Math.min(window.innerHeight - h, pos.y));
+    hud.style.left = x + "px";
+    hud.style.top = y + "px";
+    hud.style.transform = "none";
+  }
+  function bindHudDrag(hud) {
+    if (hud.dataset.dragBound) return;
+    hud.dataset.dragBound = "1";
+    let dragging = false;
+    let ox = 0;
+    let oy = 0;
+    hud.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest("button")) return;
+      const rect = hud.getBoundingClientRect();
+      dragging = true;
+      ox = e.clientX - rect.left;
+      oy = e.clientY - rect.top;
+      hud.classList.add("dragging");
+      try {
+        hud.setPointerCapture(e.pointerId);
+      } catch (_) {}
+      e.preventDefault();
+    });
+    hud.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      applyHudPos(hud, { x: e.clientX - ox, y: e.clientY - oy });
+    });
+    const end = () => {
+      if (!dragging) return;
+      dragging = false;
+      hud.classList.remove("dragging");
+      const rect = hud.getBoundingClientRect();
+      saveHudPos(rect.left, rect.top);
+    };
+    hud.addEventListener("pointerup", end);
+    hud.addEventListener("pointercancel", end);
+  }
+  function ensureHud() {
+    injectStyle();
+    let hud = document.getElementById("fi-combat-hud");
+    if (hud) {
+      hud.style.display = ""; // v5.0.0：重新启用旧版战斗条时恢复显示
+      return hud;
+    }
+    if (!document.body) return null;
+    hud = document.createElement("div");
+    hud.id = "fi-combat-hud";
+    hud.innerHTML = `
+      <button type="button" class="fi-restore" title="显示战斗统计">战斗</button>
+      <div class="fi-blocks"></div>
+    `;
+    document.body.appendChild(hud);
+    hud.querySelector(".fi-restore").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      saveHudHidden(false);
+      applyHudHidden(hud);
+    });
+    applyHudPos(hud, state.hudPos);
+    applyHudHidden(hud);
+    bindHudDrag(hud);
+    return hud;
+  }
+  function fighterList() {
+    const selfId = String(characterId() || "");
+    const list = state.combat.order
+      .map((id) => state.combat.fighters[id])
+      .filter(Boolean);
+    if (selfId) {
+      list.sort((a, b) => (String(a.id) === selfId ? 0 : 1) - (String(b.id) === selfId ? 0 : 1));
+    }
+    if (list.length) return list;
+    const self = ensureFighter(characterId(), "");
+    return self ? [self] : [];
+  }
+  function makeBlock() {
+    const block = document.createElement("div");
+    block.className = "fi-block";
+    block.innerHTML = `
+      <div class="fi-row fi-row-stats">
+        <button type="button" class="fi-reset" title="重新开始统计">重置</button>
+        <button type="button" class="fi-hide" title="隐藏浮窗">隐藏</button>
+        <span class="fi-name"></span>
+        <span class="fi-dps"></span>
+        <span class="fi-taken"></span>
+        <span class="fi-heal"></span>
+        <span class="fi-xp"></span>
+        <span class="fi-death"></span>
+      </div>
+      <div class="fi-row fi-row-potion"></div>
+    `;
+    block.querySelector(".fi-reset").addEventListener("click", resetCombatMeter);
+    block.querySelector(".fi-hide").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      saveHudHidden(true);
+      applyHudHidden();
+    });
+    return block;
+  }
+  function renderCombatHud() {
+    // v5.0.0：旧版顶部战斗条作为可选项（默认关闭，由 HUD 面板取代）
+    if (!HUD_MODULES.legacyBar) {
+      hideLegacyHud();
+      return;
+    }
+    const hud = ensureHud();
+    if (!hud) return;
+    const wrap = hud.querySelector(".fi-blocks");
+    if (!wrap) return;
+    if (!state.combat.active) {
+      paintIdleHud(hud);
+      document.getElementById("fi-hit-rate")?.remove();
+      document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
+      return;
+    }
+    applyHudHidden(hud);
+    clearIdleHud(wrap);
+    const list = fighterList();
+    const selfId = String(characterId() || "");
+    // v5.1.0：优先用游戏的 combatState.startedAt（与游戏内“战斗时长”完全一致），
+    // 重置后以重置时刻为起点；旧版用 DOM 文本猜时长，容易抓错，导致秒伤不对。
+    const elapsedSec = combatElapsedSec(gameCombatSnapshot());
+    state.combat.elapsedSec = elapsedSec;
+    // 修复：state.combat.gold 现在是个人本场收益，直接除以分钟数即可，不需要再除以人数
+    const goldPerMinPerPlayer = state.combat.gold / (elapsedSec / 60);
+    list.forEach((f, i) => {
+      const isSelf = !selfId || String(f.id) === selfId || (list.length === 1 && i === 0);
+      let block = wrap.children[i];
+      if (!block) {
+        block = makeBlock();
+        wrap.appendChild(block);
+      }
+      const resetBtn = block.querySelector(".fi-reset");
+      const hideBtn = block.querySelector(".fi-hide");
+      const nameEl = block.querySelector(".fi-name");
+      resetBtn.style.display = isSelf ? "" : "none";
+      hideBtn.style.display = isSelf ? "" : "none";
+      // v4.2.0 全职业：分块上显示职业/战斗类型（近战/远程/魔法…），单人时也显示自己的职业
+      const typeText = f.type ? (COMBAT_TYPE_CN[f.type] || f.type) : "";
+      if (list.length > 1) {
+        nameEl.textContent = [f.name || "", typeText].filter(Boolean).join(" · ");
+        nameEl.style.display = "";
+      } else {
+        nameEl.textContent = typeText;
+        nameEl.style.display = typeText ? "" : "none";
+      }
+      block.querySelector(".fi-dps").textContent = `秒伤 ${fmtRate(combatRate(dealtOf(f)))}`;
+      block.querySelector(".fi-taken").textContent = `承伤 ${fmtRate(combatRate(takenOf(f)))}`;
+      block.querySelector(".fi-heal").textContent = `回复 ${fmtRate(combatRate(f.healed))}`;
+      const xpEl = block.querySelector(".fi-xp");
+      const deathEl = block.querySelector(".fi-death");
+      if (isSelf) {
+        xpEl.style.display = "";
+        deathEl.style.display = "";
+        xpEl.textContent =
+          `总经验 ${fmtGold(state.combat.xp || 0)} · ${fmtGold(combatRate(state.combat.xp || 0) * 3600)}/时` +
+          ` · 分均金币 ${fmtGold(goldPerMinPerPlayer)}`;
+        deathEl.textContent = `死亡 ${f.deaths || 0}`;
+      } else {
+        xpEl.style.display = "none";
+        deathEl.style.display = "";
+        deathEl.textContent = `死亡 ${f.deaths || 0}`;
+      }
+      const potionEl = block.querySelector(".fi-row-potion");
+      potionEl.style.display = "";
+      potionEl.textContent = isSelf ? (potionHudText() || "药 —") : "药 —";
+    });
+    while (wrap.children.length > list.length) wrap.lastChild.remove();
+    paintCombatSkillXph();
+    paintHitRatePanel();
+  }
+  function getGameCombatSeconds() {
+    const els = document.querySelectorAll("div, span, p");
+    for (const el of els) {
+      if (el.children.length > 0) continue;
+      // 只从游戏战斗面板里取，跳过脚本浮窗/聊天/设置，避免抓到聊天或自身文案
+      if (el.closest?.("#fi-combat-panel, #fi-combat-hud, .chat-messages, .settings-panel")) continue;
+      const text = el.textContent.trim();
+      if (!text.includes("击杀") || (!text.includes("分") && !text.includes(":"))) continue;
+      if (text.length > 80) continue;
+      let m = text.match(/(\d+)分(\d+)秒/);
+      if (m) return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+      m = text.match(/(\d+):(\d{2})/);
+      if (m) return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+      m = text.match(/(\d+)分/);
+      if (m) return parseInt(m[1], 10) * 60;
+      m = text.match(/(\d+)秒/);
+      if (m) return parseInt(m[1], 10);
+    }
+    return 0;
+  }
+  function paintCombatSkillXph() {
+    const rows = document.querySelectorAll(".skill-entry--combat-sub");
+    if (!state.combat.active || !rows.length) {
+      document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
+      return;
+    }
+    rows.forEach((row) => {
+      const cn = row.querySelector(".sk-name")?.textContent?.trim();
+      // v4.2.0 全职业：中英文名都试一遍，新增职业/技能类型也能匹配上
+      const type =
+        COMBAT_CN_TYPE[cn] ||
+        Object.keys(COMBAT_TYPE_CN).find((k) => String(cn || "").toLowerCase() === k.toLowerCase());
+      const gained = type ? (state.combat.xpByType[type] || 0) : 0;
+      const perHour = combatRate(gained) * 3600;
+      const remain = type ? (state.combat.xpRemain[type] || 0) : 0;
+      let text = `${fmtGold(perHour)}/时`;
+      if (perHour > 0 && remain > 0) {
+        const eta = remain / (perHour / 3600);
+        text += ` · ${fmtEta(eta)}`;
+      }
+      let el = row.querySelector(".fi-skill-xph");
+      if (!el) {
+        el = document.createElement("span");
+        el.className = "fi-skill-xph";
+        const level = row.querySelector(".sk-level");
+        if (level) level.after(el);
+        else row.querySelector(".sk-top")?.appendChild(el);
+      }
+      el.textContent = text;
+      el.title = perHour > 0 && remain > 0 ? `按当前速度约 ${fmtEta(remain / (perHour / 3600))} 升1级` : "";
+    });
+  }
+  function fmtEta(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "";
+    if (seconds < 60) return `${Math.max(1, Math.round(seconds))}秒`;
+    if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))}分`;
+    if (seconds < 86400) {
+      const h = seconds / 3600;
+      return `${(h < 10 ? h.toFixed(1) : String(Math.round(h))).replace(/\.0$/, "")}时`;
+    }
+    const d = seconds / 86400;
+    return `${(d < 10 ? d.toFixed(1) : String(Math.round(d))).replace(/\.0$/, "")}天`;
+  }
+  function fmtGold(n) {
+    const sign = n < 0 ? "-" : "";
+    const v = Math.abs(n);
+    if (v >= 1e9) return sign + trimNum(v / 1e9) + "B";
+    if (v >= 1e6) return sign + trimNum(v / 1e6) + "M";
+    if (v >= 1e3) return sign + trimNum(v / 1e3) + "K";
+    return sign + String(Math.round(n));
+  }
+  // v5.1.0：秒伤/承伤/回复这类每秒数值保留一位小数，避免 5.8 被四舍五入成 6 看起来“算错了”
+  function fmtRate(n) {
+    const v = Number(n) || 0;
+    if (Math.abs(v) >= 1000) return fmtGold(v);
+    if (Math.abs(v) >= 100) return String(Math.round(v));
+    if (v === 0) return "0";
+    return (Math.round(v * 10) / 10).toFixed(1);
+  }
+  function trimNum(n) {
+    return n.toFixed(1).replace(/\.0$/, "");
+  }
+  function chatChannelOf(arg) {
+    return String(pick(arg, "channel", "Channel") || "world").toLowerCase();
+  }
+  function normalizeChatMessage(row) {
+    if (!row || typeof row !== "object") return null;
+    const id = pick(row, "id", "Id");
+    return {
+      id,
+      channel: chatChannelOf(row),
+      characterName: String(pick(row, "characterName", "CharacterName") || ""),
+      message: pick(row, "message", "Message") ?? "",
+      cards: pick(row, "cards", "Cards") || [],
+      isRecalled: !!(pick(row, "isRecalled", "IsRecalled")),
+      timestamp: pick(row, "timestamp", "Timestamp") || "",
+    };
+  }
+  function ingestChatHistory(arg) {
+    if (!arg) return;
+    const channel = chatChannelOf(arg);
+    const list = arg.messages || arg.Messages || [];
+    state.chat[channel] = Array.isArray(list)
+      ? list.map(normalizeChatMessage).filter(Boolean)
+      : [];
+  }
+  function ingestChatMessage(arg) {
+    const msg = normalizeChatMessage(arg);
+    if (!msg || msg.id == null) return;
+    const list = state.chat[msg.channel] || (state.chat[msg.channel] = []);
+    const idx = list.findIndex((m) => m.id === msg.id);
+    if (idx >= 0) list[idx] = msg;
+    else list.push(msg);
+    if (list.length > 200) list.splice(0, list.length - 200);
+  }
+  function markChatRecalled(arg) {
+    const id = pick(arg, "id", "Id");
+    if (id == null) return;
+    Object.values(state.chat).forEach((list) => {
+      const row = list.find((m) => m.id === id);
+      if (row) row.isRecalled = true;
+    });
+  }
+  function activeChatChannel() {
+    const active = [...document.querySelectorAll(".chat-tab")].find((el) =>
+      el.classList.contains("active")
+    );
+    const text = (active?.textContent || "").trim();
+    if (text.startsWith("交易")) return "trade";
+    if (text.startsWith("公会")) return "guild";
+    if (text.startsWith("队伍")) return "party";
+    return "world";
+  }
+  function formatChatTime(ts) {
+    const d = ts ? new Date(ts) : null;
+    if (!d || Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  }
+  function visibleChatMessages(channel) {
+    return (state.chat[channel] || []).filter((m) => m.id > 0 && !m.isRecalled);
+  }
+  function matchRowMessage(row, channel, index) {
+    const msgs = visibleChatMessages(channel);
+    const name = row.querySelector(".chat-msg-name")?.textContent?.trim() || "";
+    const time = row.querySelector(".chat-msg-time")?.textContent?.trim() || "";
+    const byIndex = msgs[index];
+    if (byIndex && (!name || byIndex.characterName === name)) return byIndex;
+    return (
+      msgs.find((m) => m.characterName === name && formatChatTime(m.timestamp) === time)
+      || byIndex
+      || null
+    );
+  }
+  function toCardRefs(cards) {
+    if (!Array.isArray(cards) || !cards.length) return null;
+    const refs = cards.map((card) => {
+      const type = pick(card, "type", "Type");
+      if (type === "order") {
+        const orderId = pick(card, "orderId", "OrderId");
+        return orderId != null ? { type: "order", orderId } : card;
+      }
+      if (type === "item") {
+        const itemId = pick(card, "itemId", "ItemId");
+        if (itemId == null) return card;
+        return {
+          type: "item",
+          itemId,
+          enhancementLevel: pick(card, "enhancementLevel", "EnhancementLevel") ?? 0,
+        };
+      }
+      if (type === "skill") {
+        return {
+          type: "skill",
+          kind: pick(card, "kind", "Kind"),
+          key: pick(card, "key", "Key"),
+        };
+      }
+      return card;
+    }).filter(Boolean);
+    return refs.length ? refs : null;
+  }
+  function sendTargetOf(channel) {
+    if (channel === "trade") return "SendTradeChat";
+    if (channel === "guild") return "SendGuildChat";
+    if (channel === "party") return "SendPartyChat";
+    return "SendWorldChat";
+  }
+  function repeatMessage(msg, channel) {
+    if (!msg || msg.isRecalled) return;
+    const now = Date.now();
+    if (now - state.lastRepeatAt < 800) return;
+    const text = String(msg.message || "");
+    const cards = toCardRefs(msg.cards);
+    const plain = text.replaceAll(SLOT_CHAR, "").trim();
+    if (!plain && !cards) return;
+    const target = sendTargetOf(channel);
+    // v4.4.0：与游戏客户端一致，SendWorldChat/SendTradeChat/SendGuildChat/SendPartyChat
+    // 现在都是 (message, ?, cards, ?) 四个参数，且必须按 messagepack 编码发送。
+    let ok = false;
+    if (cards) {
+      ok = sendHub(target, [text, null, cards, null]);
+    } else {
+      const fallback = text.split(SLOT_CHAR).reduce((out, part, i) => {
+        const label = msg.cards[i]?.label || msg.cards[i]?.Label || "";
+        return out + part + label;
+      }, "");
+      ok = sendHub(target, [fallback, null, null, null]);
+    }
+    if (ok) state.lastRepeatAt = now;
+  }
+  function copyVueScope(fromEl, toEl) {
+    if (!fromEl) return;
+    for (const attr of fromEl.attributes) {
+      if (attr.name.startsWith("data-v-")) toEl.setAttribute(attr.name, attr.value);
+    }
+  }
+  function paintRepeatButtons() {
+    injectStyle();
+    const rows = document.querySelectorAll(".chat-messages .chat-msg-item");
+    rows.forEach((row) => {
+      const bar = row.querySelector(".chat-msg-hover-btns");
+      if (!bar) return;
+      let btn = bar.querySelector(".fi-repeat-btn");
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chat-msg-hover-btn fi-repeat-btn";
+        btn.title = "复读";
+        btn.innerHTML = REPEAT_SVG;
+        copyVueScope(bar.querySelector(".chat-msg-hover-btn"), btn);
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const item = e.currentTarget.closest(".chat-msg-item");
+          if (!item) return;
+          const rowsNow = [...document.querySelectorAll(".chat-messages .chat-msg-item")];
+          const msg = matchRowMessage(item, activeChatChannel(), rowsNow.indexOf(item));
+          if (msg) repeatMessage(msg, activeChatChannel());
+        });
+        bar.appendChild(btn);
+      }
+    });
+  }
+  function injectStyle() {
+    if (document.getElementById("fi-combat-style")) return;
+    const css = document.createElement("style");
+    css.id = "fi-combat-style";
+    css.textContent = `
+      #fi-combat-hud {
+        position: fixed;
+        top: 10px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 2147483000;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 0;
+        background: none;
+        border: none;
+        font-size: 15px;
+        font-weight: 800;
+        letter-spacing: .02em;
+        max-width: min(96vw, 1100px);
+        cursor: grab;
+        user-select: none;
+        touch-action: none;
+      }
+      #fi-combat-hud .fi-blocks {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      #fi-combat-hud .fi-block {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 14px;
+        border-radius: 10px;
+        background: rgba(8, 12, 18, .88);
+        border: 1px solid #2a3548;
+      }
+      #fi-combat-hud .fi-row {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+      }
+      #fi-combat-hud .fi-row-stats {
+        flex-wrap: nowrap;
+        white-space: nowrap;
+      }
+      #fi-combat-hud .fi-row-potion {
+        color: #c4b5fd;
+        font-size: 14px;
+        min-height: 1.2em;
+        flex-wrap: wrap;
+        white-space: normal;
+      }
+      #fi-combat-hud .fi-name { color: #93c5fd; }
+      #fi-combat-hud .fi-idle {
+        color: #999;
+        text-align: center;
+        padding: 10px;
+      }
+      #fi-combat-hud.dragging { cursor: grabbing; }
+      #fi-combat-hud .fi-reset,
+      #fi-combat-hud .fi-hide {
+        cursor: pointer;
+        color: #e2e8f0;
+        background: #1e293b;
+        border: 1px solid #475569;
+        border-radius: 6px;
+        padding: 1px 8px;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0;
+      }
+      #fi-combat-hud .fi-reset:hover,
+      #fi-combat-hud .fi-hide:hover { background: #334155; }
+      #fi-combat-hud .fi-dps { color: #f87171; }
+      #fi-combat-hud .fi-taken { color: #fbbf24; }
+      #fi-combat-hud .fi-heal { color: #4ade80; }
+      #fi-combat-hud .fi-xp { color: #60a5fa; }
+      #fi-combat-hud .fi-death { color: #fda4af; }
+      #fi-combat-hud .fi-potion { color: #c4b5fd; }
+      #fi-combat-hud .fi-restore {
+        display: none;
+        align-self: flex-start;
+        cursor: pointer;
+        color: #cbd5e1;
+        background: rgba(8, 12, 18, .88);
+        border: 1px solid #2a3548;
+        border-radius: 8px;
+        padding: 4px 10px;
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0;
+        pointer-events: auto;
+      }
+      #fi-combat-hud .fi-restore:hover { background: #1e293b; color: #e2e8f0; }
+      .fi-skill-xph {
+        color: #60a5fa;
+        font-size: 11px;
+        font-weight: 700;
+        margin-left: 4px;
+        white-space: nowrap;
+      }
+      .chat-msg:hover .fi-repeat-btn { opacity: 1; }
+      .fi-repeat-btn { opacity: 0; }
+      .fi-repeat-btn:hover { color: #58a6ff; }
+      #fi-hit-rate {
+        position: fixed;
+        z-index: 40;
+        pointer-events: none;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        max-width: 9.5em;
+        font-size: 12px;
+        font-weight: 700;
+        line-height: 1.35;
+        color: #cbd5e1;
+        text-shadow: 0 1px 2px rgba(0,0,0,.75);
+        white-space: nowrap;
+      }
+      #fi-hit-rate .fi-hit-line { letter-spacing: .02em; }
+    `;
+    (document.head || document.documentElement).appendChild(css);
+  }
+  // =====================================================================
+  // v5.0.0 HUD 面板（参考 FishIdle HUD 1.0.0）
+  //  · 分区展示战斗/输出/队伍/药剂/命中率/技能经验
+  //  · 可拖动、可收起，位置与收起状态记忆
+  //  · 置顶小窗（画中画）、死亡告警、保持活跃
+  //  · 游戏设置页新增“战斗统计”模块开关
+  // =====================================================================
+  const PANEL_ID = "fi-combat-panel";
+  const PANEL_POS_KEY = "fi-combat-panel-pos";
+  const PANEL_COLLAPSE_KEY = "fi-combat-panel-collapse";
+  const HUD_MODULES_LS = "fi-combat-hud-modules";
+  const HUD_MODULES = {
+    panel: true,
+    legacyBar: false,
+    deathAlert: true,
+    hitRate: true,
+    skillXph: true,
+    chatRepeat: true,
+  };
+  try {
+    const saved = JSON.parse(localStorage.getItem(HUD_MODULES_LS) || "{}");
+    for (const key of Object.keys(HUD_MODULES)) {
+      if (typeof saved[key] === "boolean") HUD_MODULES[key] = saved[key];
+    }
+  } catch (_) {}
+  // ---- v5.1.0：HUD 显示内容组合（分区开关 + 预设） ----
+  const LAYOUT_LS = "fi-combat-hud-layout";
+  const HUD_GROUPS = [
+    { key: "overview", label: "战斗概览", desc: "区域、生命、击杀、时长、死亡" },
+    { key: "damage", label: "伤害统计", desc: "秒伤、总伤害、承伤、回复" },
+    { key: "economy", label: "经验与金币", desc: "总经验、经验/时、分均金币、累计金币" },
+    { key: "party", label: "队伍", desc: "队友秒伤、承伤与死亡" },
+    { key: "potions", label: "药剂", desc: "药剂余量与耗尽预计" },
+    { key: "hits", label: "命中率", desc: "按怪实战命中率（面板内）" },
+    { key: "skills", label: "技能经验", desc: "各战斗技能经验/时与升级预计" },
+    { key: "last", label: "上一场摘要", desc: "战斗结束后显示上一场统计" },
+  ];
+  const LAYOUT_PRESETS = {
+    minimal: { label: "极简", groups: ["damage"] },
+    standard: { label: "标准", groups: ["overview", "damage", "economy", "party", "potions"] },
+    full: { label: "完整", groups: HUD_GROUPS.map((g) => g.key) },
+    profit: { label: "收益", groups: ["economy", "potions", "skills"] },
+    custom: { label: "自定义", groups: null },
+  };
+  const LAYOUT_PRESET_ORDER = ["minimal", "standard", "full", "profit"];
+  const hudLayout = {
+    preset: "full", // 默认完整：与 v5.0.0 首次安装看到的内容一致，用户可切到极简/标准/收益
+    groups: {},
+    rawDamage: false, // true = 伤害含溢出（原始口径）；false = 有效伤害（与游戏内 DPS 一致）
+  };
+  for (const g of HUD_GROUPS) hudLayout.groups[g.key] = true;
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAYOUT_LS) || "null");
+    if (saved && typeof saved === "object") {
+      if (saved.preset && LAYOUT_PRESETS[saved.preset]) hudLayout.preset = saved.preset;
+      if (saved.groups && typeof saved.groups === "object") {
+        for (const g of HUD_GROUPS) {
+          if (typeof saved.groups[g.key] === "boolean") hudLayout.groups[g.key] = saved.groups[g.key];
+        }
+      }
+      if (typeof saved.rawDamage === "boolean") hudLayout.rawDamage = saved.rawDamage;
+    }
+  } catch (_) {}
+  function persistLayout() {
+    try {
+      localStorage.setItem(LAYOUT_LS, JSON.stringify(hudLayout));
+    } catch (_) {}
+  }
+  // 伤害取值：默认有效伤害（排除溢出，和游戏内战斗统计一致）；勾选“伤害含溢出”后用原始值。
+  function dealtOf(f) {
+    if (!f) return 0;
+    return Number(hudLayout.rawDamage ? f.dealtRaw || 0 : f.dealt || 0) || 0;
+  }
+  function takenOf(f) {
+    if (!f) return 0;
+    return Number(hudLayout.rawDamage ? f.takenRaw || 0 : f.taken || 0) || 0;
+  }
+  const HUD_MODULE_DEFS = [
+    { key: "panel", label: "悬浮面板", desc: "战斗统计 HUD 面板：分区展示、拖动、收起、置顶小窗与死亡告警" },
+    { key: "deathAlert", label: "死亡告警", desc: "死亡时面板闪烁红色横幅，并在浏览器标题上提示" },
+    { key: "hitRate", label: "命中率侧栏贴片", desc: "战斗中在队友卡片右侧显示按怪的实战命中率" },
+    { key: "skillXph", label: "技能经验侧栏贴片", desc: "在战斗技能条目上显示经验速率与升一级预计时间" },
+    { key: "chatRepeat", label: "聊天复读按钮", desc: "鼠标悬停聊天消息时显示复读按钮" },
+  ];
+  let panelEl = null;
+  let panelLastHtml = null;
+  let panelLastStatus = null;
+  let panelCollapsed = false;
+  let pipVideo = null;
+  let pipCanvas = null;
+  let pipCtx = null;
+  let pipStream = null;
+  let pipError = null;
+  const PIP_SCALE = 2;
+  const PIP_W = 340;
+  let titleAlertOn = false;
+  let titleBase = "";
+  let titleAliveSince = 0;
+  const TITLE_ALERT = "☠ FishIdle 死亡告警"; // 与 FishIdle HUD 使用同一标题，避免两个脚本互相覆盖
+
+  function getPiniaStore(id) {
+    const app = document.querySelector("#app")?.__vue_app__;
+    return app?.config?.globalProperties?.$pinia?._s?.get(id) ?? null;
+  }
+  function getGameStore() {
+    return getPiniaStore("game");
+  }
+  function gameCombatSnapshot() {
+    const g = getGameStore();
+    if (!g) return null;
+    // 单人战斗在 game.combatState；组队战斗有时挂在 game.party.combatState 下
+    const cs = g.combatState || g.party?.combatState || null;
+    const p = cs?.player || null;
+    const hp = Number(p?.currentHp ?? cs?.currentHp);
+    const maxHp = Number(p?.maxHp ?? cs?.maxHp);
+    const deadUntil = cs?.deadUntil ? new Date(cs.deadUntil).getTime() : 0;
+    const zoneId = cs?.zoneId ?? cs?.combatZoneId;
+    const zone = (g.combatZones || []).find((z) => z.id === zoneId);
+    const kills = Number(cs?.killCount);
+    const gold = Number(g.gold);
+    return {
+      inCombat: !!cs,
+      hp: Number.isFinite(hp) ? hp : null,
+      maxHp: Number.isFinite(maxHp) ? maxHp : null,
+      deadUntil: Number.isFinite(deadUntil) ? deadUntil : 0,
+      zoneName: zone?.name ?? (zoneId != null ? `#${zoneId}` : ""),
+      kills: Number.isFinite(kills) ? kills : null,
+      connection: g.connectionStatus ?? "",
+      gold: Number.isFinite(gold) ? gold : null,
+      startedAt: cs?.startedAt ?? null, // v5.1.0：游戏内的战斗开始时间，用于秒伤计时
+      skills: g.combatSkills || [],
+    };
+  }
+  const escHtml = (value) =>
+    String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+  const panelRow = (label, value, o = {}) =>
+    `<div class="fi-p-row${o.stale ? " fi-p-stale" : ""}">
+       <span class="fi-p-label"${o.lo ? ` style="opacity:${o.lo};"` : ""}>${escHtml(label)}</span>
+       <span class="fi-p-val"${o.accent ? ` style="color:${o.accentColor || "#7fd4a0"};${o.bold ? "font-weight:600;" : ""}"` : ""}>${escHtml(value)}</span>
+     </div>`;
+  const panelSection = (s) =>
+    `<div class="fi-p-sec">
+       <div class="fi-p-sec-title">${escHtml(s.title)}</div>
+       ${s.rows.map((r) => panelRow(r.label, r.value, r)).join("")}
+     </div>`;
+  function fmtSpan(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "—";
+    sec = Math.round(sec);
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (d > 0) return `${d}天${h}时`;
+    if (h > 0) return `${h}时${m}分`;
+    if (m > 0) return `${m}分${s}秒`;
+    return `${s}秒`;
+  }
+  function parseStartedMs(snap) {
+    const t = snap?.startedAt;
+    if (t == null) return NaN;
+    if (typeof t === "number") return t;
+    if (t instanceof Date) return t.getTime();
+    const ms = Date.parse(t);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  function combatElapsedSec(snap) {
+    const now = Date.now();
+    // 重置统计后，以重置时刻为起点（游戏 startedAt 还是整场战斗的开始，不能再用）
+    if (state.combat.resetAt) return Math.max(0.001, (now - state.combat.resetAt) / 1000);
+    // 重置/开战时刻优先（与游戏战斗统计的 session 计时一致）；缺失时用游戏 startedAt 兜底
+    const startedMs = parseStartedMs(snap);
+    if (Number.isFinite(startedMs)) {
+      const sec = (now - startedMs) / 1000;
+      if (sec > 0 && sec < 86400 * 7) return sec;
+    }
+    const scriptSec = Math.max((now - state.combat.startedAt) / 1000, 0.001);
+    // 最后才用 DOM 文本兜底，并且只在与脚本计时大致吻合时采信，防止抓到聊天里的数字
+    const gameSec = getGameCombatSeconds();
+    if (gameSec > 0 && Math.abs(gameSec - scriptSec) <= Math.max(10, scriptSec * 0.5)) return gameSec;
+    return scriptSec;
+  }
+  function panelStatusText(now, snap) {
+    let status = "";
+    if (state.authFailAt && now - state.authFailAt < 300000) {
+      status = `⚠ 登录失效 ${state.authStatus}`;
+    } else if (snap?.connection && String(snap.connection).toLowerCase() !== "connected") {
+      status = `⚠ 连接: ${snap.connection}`;
+    } else if (document.hidden) {
+      status = keepAlive.on ? "⏸ 后台·保持活跃" : "⏸ 后台";
+    }
+    if (pipError && now < pipError.until) status = (status ? status + " · " : "") + `📌 ${pipError.text}`;
+    return status;
+  }
+  function panelDeathAlert(now, snap) {
+    if (!HUD_MODULES.deathAlert) return null;
+    if (snap) {
+      if (snap.deadUntil && snap.deadUntil > now) return { reviveIn: (snap.deadUntil - now) / 1000 };
+      if (snap.hp != null && snap.hp <= 0) return { reviveIn: null };
+    }
+    const self = state.combat.fighters[String(characterId() || "")];
+    if (state.combat.active && self?.lastDeathAt && now - self.lastDeathAt < 8000) return { reviveIn: null };
+    return null;
+  }
+  function alertText(a) {
+    return a?.reviveIn != null ? `☠ 已死亡（${fmtSpan(a.reviveIn)} 后复活）` : "☠ 已死亡";
+  }
+  function applyPanelTitle(alert, now) {
+    if (!HUD_MODULES.deathAlert) {
+      if (titleAlertOn) {
+        if (document.title === TITLE_ALERT && titleBase) document.title = titleBase;
+        titleAlertOn = false;
+        titleAliveSince = 0;
+      }
+      return;
+    }
+    if (alert) {
+      if (!titleAlertOn) {
+        // 如果标题已经被 FishIdle HUD 的告警占用，则不要把它记成“原本的标题”，让 HUD 负责恢复
+        titleBase = document.title === TITLE_ALERT ? "" : document.title;
+        titleAlertOn = true;
+      }
+      titleAliveSince = 0;
+      if (document.title !== TITLE_ALERT) document.title = TITLE_ALERT;
+    } else if (titleAlertOn) {
+      if (!titleAliveSince) titleAliveSince = now;
+      if (now - titleAliveSince > 3000) {
+        titleAlertOn = false;
+        if (document.title === TITLE_ALERT && titleBase) document.title = titleBase;
+      }
+    }
+  }
+  function buildPanelModel() {
+    const now = Date.now();
+    const snap = gameCombatSnapshot();
+    const alert = panelDeathAlert(now, snap);
+    const status = panelStatusText(now, snap);
+    const sections = [];
+    const G = hudLayout.groups;
+    const active = state.combat.active;
+    const selfId = String(characterId() || "");
+    const self = state.combat.fighters[selfId] || null;
+    const startedAt = state.combat.resetAt || state.combat.startedAt || 0;
+    const elapsed = active
+      ? combatElapsedSec(snap)
+      : Number.isFinite(state.combat.endedElapsed) && state.combat.endedElapsed > 0
+        ? state.combat.endedElapsed
+        : state.combat.endedAt && startedAt
+          ? Math.max(1, (state.combat.endedAt - startedAt) / 1000)
+          : 0;
+    state.combat.elapsedSec = elapsed;
+    const rate = (v) => (elapsed > 0 ? (Number(v) || 0) / elapsed : 0);
+    if (!active) {
+      // 战斗结束后 10 分钟内展示“上一场”摘要，之后只显示空闲提示
+      const recent = state.combat.endedAt && now - state.combat.endedAt < 600000;
+      if (G.last && startedAt && recent) {
+        sections.push({
+          title: "上一场",
+          rows: [
+            { label: "时长", value: fmtSpan(elapsed) },
+            { label: "秒伤", value: fmtRate(rate(dealtOf(self))), accent: true, accentColor: "#f87171" },
+            { label: "总伤害", value: fmtGold(dealtOf(self)) },
+            { label: "承伤", value: fmtRate(rate(takenOf(self))), accent: true, accentColor: "#fbbf24" },
+            { label: "回复", value: fmtRate(rate(self?.healed)), accent: true, accentColor: "#4ade80" },
+            { label: "总经验", value: fmtGold(state.combat.xp || 0) },
+            { label: "分均金币", value: fmtGold(rate(state.combat.gold) * 60) },
+            { label: "死亡", value: String(self?.deaths || 0) },
+            { label: "状态", value: "等待下一场战斗" },
+          ],
+        });
+        return { status, sections, alert, empty: null };
+      }
+      return { status, sections, alert, empty: idleHudText() };
+    }
+    if (G.overview) {
+      const fightRows = [];
+      if (snap?.zoneName) fightRows.push({ label: "区域", value: snap.zoneName, accent: true, accentColor: "#93c5fd" });
+      if (snap?.hp != null) {
+        const pct = snap.maxHp > 0 ? Math.round((snap.hp / snap.maxHp) * 100) : null;
+        const hpNow = Math.round(snap.hp).toLocaleString("zh-CN");
+        const hpMax = snap.maxHp != null ? Math.round(snap.maxHp).toLocaleString("zh-CN") : "?";
+        fightRows.push({
+          label: "生命",
+          value: pct == null ? hpNow : `${hpNow} / ${hpMax}（${pct}%）`,
+          accent: true,
+          accentColor: pct != null && pct <= 30 ? "#f87171" : "#7fd4a0",
+        });
+      }
+      fightRows.push({ label: "时长", value: fmtSpan(elapsed) });
+      if (snap?.kills != null) fightRows.push({ label: "击杀", value: String(snap.kills) });
+      fightRows.push({ label: "死亡", value: String(self?.deaths || state.combat.deaths || 0), accent: (self?.deaths || 0) > 0, accentColor: "#fda4af" });
+      sections.push({ title: "战斗概览", rows: fightRows });
+    }
+
+    if (G.damage) {
+      sections.push({
+        title: "伤害",
+        rows: [
+          { label: "秒伤", value: fmtRate(rate(dealtOf(self))), accent: true, accentColor: "#f87171" },
+          { label: "总伤害", value: fmtGold(dealtOf(self)) },
+          { label: "承伤/秒", value: fmtRate(rate(takenOf(self))), accent: true, accentColor: "#fbbf24" },
+          { label: "回复/秒", value: fmtRate(rate(self?.healed)), accent: true, accentColor: "#4ade80" },
+        ],
+      });
+    }
+
+    if (G.economy) {
+      const outRows = [
+        { label: "总经验", value: fmtGold(state.combat.xp || 0) },
+        { label: "经验/时", value: fmtGold(rate(state.combat.xp || 0) * 3600), accent: true, accentColor: "#60a5fa" },
+        { label: "分均金币", value: fmtGold(rate(state.combat.gold) * 60) },
+        { label: "本场金币", value: fmtGold(state.combat.gold || 0) },
+      ];
+      if (state.lastGold) outRows.push({ label: "累计金币", value: fmtGold(state.lastGold) });
+      sections.push({ title: "收益", rows: outRows });
+    }
+
+    if (G.party) {
+      const party = fighterList().filter((f) => String(f.id) !== selfId);
+      if (party.length) {
+        const rows = party.map((f) => {
+          const type = f.type ? COMBAT_TYPE_CN[f.type] || f.type : "";
+          const bits = [`秒伤 ${fmtRate(rate(dealtOf(f)))}`, `承伤 ${fmtRate(rate(takenOf(f)))}`];
+          if (f.deaths) bits.push(`☠${f.deaths}`);
+          return { label: [f.name || `#${f.id}`, type].filter(Boolean).join(" · "), value: bits.join(" · ") };
+        });
+        sections.push({ title: "队伍", rows });
+      }
+    }
+
+    if (G.potions) {
+      const slots = state.potions.slots.filter((s) => s && s.itemId && s.unlocked && s.qty > 0);
+      if (slots.length) {
+        const rows = slots.map((s) => {
+          const w = state.potions.watch[s.slotNumber];
+          const eta = potionEta(s);
+          return {
+            label: shortPotionName(s.name),
+            value: `×${s.qty}` + (w && w.used > 0 ? ` · 剩 ${fmtEta(eta)}` : ""),
+          };
+        });
+        sections.push({ title: "药剂", rows });
+      }
+    }
+
+    if (G.hits) {
+      const monsters = Object.keys(state.combat.hitStats || {});
+      if (monsters.length) {
+        const rows = monsters.slice(0, 12).map((name) => {
+          const row = state.combat.hitStats[name] || {};
+          const n = (row.hits || 0) + (row.misses || 0);
+          const pct = n > 0 ? Math.round(((row.hits || 0) / n) * 100) : 0;
+          return { label: first2(name), value: `${pct}%（${row.hits || 0}/${n}）` };
+        });
+        if (monsters.length > 12) rows.push({ label: `…另有 ${monsters.length - 12} 种怪`, value: "" });
+        sections.push({ title: "命中率", rows });
+      }
+    }
+
+    if (G.skills) {
+      const types = Object.keys(state.combat.xpByType || {}).filter((ty) => (state.combat.xpByType[ty] || 0) > 0);
+      if (types.length) {
+        const byType = new Map((snap?.skills || []).map((s) => [s.combatSkillType ?? s.skillType, s]));
+        const rows = types.map((ty) => {
+          const gained = state.combat.xpByType[ty] || 0;
+          const perHour = rate(gained) * 3600;
+          const remain = state.combat.xpRemain[ty] || 0;
+          const level = byType.get(ty)?.level;
+          let value = `${fmtGold(perHour)}/时`;
+          if (perHour > 0 && remain > 0) value += ` · ${fmtEta(remain / (perHour / 3600))}`;
+          return { label: `${COMBAT_TYPE_CN[ty] || ty}${level != null ? ` Lv.${level}` : ""}`, value, accent: true, accentColor: "#60a5fa" };
+        });
+        sections.push({ title: "技能经验", rows });
+      }
+    }
+    return { status, sections, alert, empty: sections.length ? null : "未选择显示内容（点击 ▦ 设置）" };
+  }
+  function injectPanelStyle() {
+    if (document.getElementById("fi-combat-panel-style")) return;
+    const css = document.createElement("style");
+    css.id = "fi-combat-panel-style";
+    css.textContent = `
+      @keyframes fi-p-blink { from { opacity: 1 } to { opacity: .55 } }
+      #fi-combat-panel {
+        position: fixed;
+        top: 12px;
+        right: 12px;
+        z-index: 2147483000;
+        min-width: 280px;
+        max-width: 380px;
+        max-height: calc(100vh - 24px);
+        display: flex;
+        flex-direction: column;
+        background: rgba(16, 20, 28, .92);
+        color: #dfe6f0;
+        font: 12px/1.55 system-ui, sans-serif;
+        border: 1px solid rgba(120, 160, 255, .25);
+        border-radius: 10px;
+        box-shadow: 0 6px 24px rgba(0, 0, 0, .45);
+        backdrop-filter: blur(6px);
+        user-select: none;
+        overflow: hidden;
+        touch-action: none;
+      }
+      #fi-combat-panel .fi-p-inner {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        max-height: calc(100vh - 24px);
+      }
+      #fi-combat-panel .fi-p-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 10px;
+        cursor: move;
+        border-bottom: 1px solid rgba(120, 160, 255, .18);
+        flex: 0 0 auto;
+      }
+      #fi-combat-panel.dragging .fi-p-head { cursor: grabbing; }
+      #fi-combat-panel .fi-p-title { font-weight: 600; letter-spacing: .5px; white-space: nowrap; flex: 0 0 auto; }
+      #fi-combat-panel .fi-p-status {
+        font-size: 10px;
+        opacity: .6;
+        color: #e8b45a;
+        white-space: nowrap;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex: 1 1 auto;
+      }
+      #fi-combat-panel .fi-p-spacer { flex: 1; }
+      #fi-combat-panel .fi-p-btn {
+        all: unset;
+        cursor: pointer;
+        padding: 0 4px;
+        opacity: .7;
+        font-size: 13px;
+        line-height: 1;
+      }
+      #fi-combat-panel .fi-p-btn:hover { opacity: 1; }
+      #fi-combat-panel .fi-p-body {
+        padding: 8px 10px 10px;
+        overflow-y: auto;
+        min-height: 0;
+        flex: 1 1 auto;
+        touch-action: pan-y;
+        overscroll-behavior: contain;
+      }
+      #fi-combat-panel .fi-p-row { display: flex; justify-content: space-between; gap: 12px; }
+      #fi-combat-panel .fi-p-stale { opacity: .55; }
+      #fi-combat-panel .fi-p-label {
+        opacity: .75;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 60%;
+      }
+      #fi-combat-panel .fi-p-val {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        color: #dfe6f0;
+      }
+      #fi-combat-panel .fi-p-sec-title {
+        margin: 7px 0 2px;
+        font-size: 10px;
+        letter-spacing: 1px;
+        opacity: .5;
+      }
+      #fi-combat-panel .fi-p-empty { opacity: .55; }
+      #fi-combat-panel .fi-p-alert {
+        margin: 2px 0 6px;
+        padding: 6px 10px;
+        border-radius: 6px;
+        font-weight: 700;
+        background: #7f1d1d;
+        color: #fecaca;
+        text-align: center;
+        animation: fi-p-blink 1s infinite alternate;
+      }
+      #fi-combat-panel .fi-p-restore {
+        display: none;
+        cursor: pointer;
+        color: #cbd5e1;
+        background: rgba(8, 12, 18, .88);
+        border: 1px solid #2a3548;
+        border-radius: 8px;
+        padding: 4px 10px;
+        font-size: 13px;
+        font-weight: 700;
+        pointer-events: auto;
+      }
+      #fi-combat-panel .fi-p-restore:hover { background: #1e293b; color: #e2e8f0; }
+      #fi-combat-panel.fi-p-hidden {
+        background: none;
+        border: none;
+        box-shadow: none;
+        backdrop-filter: none;
+        min-width: 0;
+      }
+      #fi-combat-panel.fi-p-hidden .fi-p-inner { display: none; }
+      #fi-combat-panel.fi-p-hidden .fi-p-restore { display: inline-block; }
+      #fi-combat-panel .fi-p-config {
+        padding: 8px 10px;
+        border-bottom: 1px solid rgba(120, 160, 255, .14);
+        background: rgba(255, 255, 255, .025);
+        flex: 0 0 auto;
+        max-height: 42vh;
+        overflow-y: auto;
+        touch-action: pan-y;
+        overscroll-behavior: contain;
+      }
+      .fi-cfg-head {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        font-size: 10px;
+        letter-spacing: 1px;
+        opacity: .6;
+        margin-bottom: 6px;
+      }
+      .fi-cfg-head span { font-size: 10px; letter-spacing: 0; opacity: .8; }
+      .fi-cfg-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+      .fi-cfg-chip {
+        all: unset;
+        cursor: pointer;
+        padding: 2px 9px;
+        border-radius: 6px;
+        font-size: 11px;
+        background: rgba(255, 255, 255, .06);
+        color: #c9d1d9;
+      }
+      .fi-cfg-chip:hover { background: rgba(255, 255, 255, .12); }
+      .fi-cfg-chip.active { background: #1d4ed8; color: #fff; }
+      .fi-cfg-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin-bottom: 8px; }
+      .fi-cfg-group { display: flex; align-items: center; gap: 5px; font-size: 11px; cursor: pointer; white-space: nowrap; }
+      .fi-cfg-group input { margin: 0; accent-color: #60a5fa; }
+      .fi-cfg-foot {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        font-size: 11px;
+        border-top: 1px solid rgba(255, 255, 255, .06);
+        padding-top: 7px;
+      }
+      .fi-cfg-foot label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+      .fi-cfg-foot input { margin: 0; accent-color: #60a5fa; }
+      .fi-cfg-btn {
+        all: unset;
+        cursor: pointer;
+        margin-left: auto;
+        padding: 2px 8px;
+        border-radius: 5px;
+        background: rgba(255, 255, 255, .06);
+        color: #c9d1d9;
+        font-size: 11px;
+      }
+      .fi-cfg-btn:hover { background: rgba(255, 255, 255, .12); }
+      @media (max-width: 520px) {
+        #fi-combat-panel { min-width: 240px; max-width: calc(100vw - 16px); }
+        #fi-combat-panel .fi-p-head { gap: 4px; padding: 6px 8px; }
+        #fi-combat-panel .fi-p-title { font-size: 11px; letter-spacing: 0; }
+        #fi-combat-panel .fi-p-btn { padding: 0 2px; font-size: 12px; }
+        #fi-combat-panel .fi-p-status { max-width: 64px; }
+        .fi-cfg-groups { gap: 4px 6px; }
+      }
+      #fi-settings-pane[hidden] { display: none !important; }
+    `;
+    (document.head || document.documentElement).appendChild(css);
+  }
+  function applyPanelPos(pos) {
+    if (!panelEl) return;
+    if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) {
+      panelEl.style.left = "";
+      panelEl.style.top = "";
+      panelEl.style.right = "";
+      return;
+    }
+    const w = panelEl.offsetWidth || 300;
+    const h = panelEl.offsetHeight || 60;
+    const x = Math.max(0, Math.min(window.innerWidth - Math.min(w, 60), pos.x));
+    const y = Math.max(0, Math.min(window.innerHeight - Math.min(h, 30), pos.y));
+    panelEl.style.left = x + "px";
+    panelEl.style.top = y + "px";
+    panelEl.style.right = "auto";
+  }
+  function bindPanelDrag() {
+    const head = panelEl.querySelector(".fi-p-head");
+    if (!head || head.dataset.dragBound) return;
+    head.dataset.dragBound = "1";
+    let dragging = false;
+    let ox = 0;
+    let oy = 0;
+    head.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest("button")) return;
+      const rect = panelEl.getBoundingClientRect();
+      dragging = true;
+      ox = e.clientX - rect.left;
+      oy = e.clientY - rect.top;
+      panelEl.classList.add("dragging");
+      try {
+        head.setPointerCapture(e.pointerId);
+      } catch (_) {}
+      e.preventDefault();
+    });
+    head.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const x = Math.max(0, Math.min(window.innerWidth - 60, e.clientX - ox));
+      const y = Math.max(0, Math.min(window.innerHeight - 28, e.clientY - oy));
+      panelEl.style.left = x + "px";
+      panelEl.style.top = y + "px";
+      panelEl.style.right = "auto";
+    });
+    const end = () => {
+      if (!dragging) return;
+      dragging = false;
+      panelEl.classList.remove("dragging");
+      const rect = panelEl.getBoundingClientRect();
+      try {
+        localStorage.setItem(PANEL_POS_KEY, JSON.stringify({ x: rect.left, y: rect.top }));
+      } catch (_) {}
+    };
+    head.addEventListener("pointerup", end);
+    head.addEventListener("pointercancel", end);
+  }
+  function applyPanelCollapsed() {
+    if (!panelEl) return;
+    const body = panelEl.querySelector(".fi-p-body");
+    const btn = panelEl.querySelector(".fi-p-min");
+    if (body) body.style.display = panelCollapsed ? "none" : "";
+    if (btn) btn.textContent = panelCollapsed ? "＋" : "—";
+  }
+  function applyPanelHidden() {
+    if (!panelEl) return;
+    const hidden = !!state.hudHidden;
+    panelEl.classList.toggle("fi-p-hidden", hidden);
+    panelEl.style.pointerEvents = hidden ? "none" : "";
+    const restore = panelEl.querySelector(".fi-p-restore");
+    if (restore) restore.style.pointerEvents = "auto";
+  }
+  function syncKeepAliveUi() {
+    if (!panelEl) return;
+    const btn = panelEl.querySelector(".fi-p-ka");
+    if (!btn) return;
+    btn.style.opacity = keepAlive.on ? "1" : ".45";
+    btn.style.color = keepAlive.on ? "#7fd4a0" : "";
+    btn.title = keepAlive.on
+      ? "保持活跃：开（后台时对游戏保持可见，战斗照常结算，点击关闭）"
+      : "保持活跃：关（后台时游戏暂停结算，点击开启）";
+  }
+  function syncPipBtn() {
+    if (!panelEl) return;
+    const btn = panelEl.querySelector(".fi-p-pip");
+    if (!btn) return;
+    const on = !!(pipVideo && document.pictureInPictureElement === pipVideo);
+    btn.textContent = on ? "↩" : "📌";
+    btn.style.opacity = on ? "1" : ".7";
+  }
+  function ensurePanel() {
+    if (!HUD_MODULES.panel) return null;
+    if (panelEl?.isConnected) return panelEl;
+    if (!document.body) return null;
+    injectPanelStyle();
+    panelEl = document.createElement("div");
+    panelEl.id = PANEL_ID;
+    panelLastHtml = null;
+    panelLastStatus = null;
+    panelEl.innerHTML = `
+      <button type="button" class="fi-p-restore" title="显示战斗统计">战斗</button>
+      <div class="fi-p-inner">
+        <div class="fi-p-head">
+          <span class="fi-p-title">⚔ 战斗统计</span>
+          <span class="fi-p-status"></span>
+          <span class="fi-p-spacer"></span>
+          <button type="button" class="fi-p-btn fi-p-pip" title="置顶小窗（无网址栏，浏览器最小化仍可见）">📌</button>
+          <button type="button" class="fi-p-btn fi-p-bar" title="顶部紧凑战斗条">▤</button>
+          <button type="button" class="fi-p-btn fi-p-ka" title="保持活跃">⚡</button>
+          <button type="button" class="fi-p-btn fi-p-cfg" title="显示内容与组合">▦</button>
+          <button type="button" class="fi-p-btn fi-p-min" title="收起/展开">—</button>
+          <button type="button" class="fi-p-btn fi-p-close" title="隐藏（油猴菜单可恢复）">✕</button>
+        </div>
+        <div class="fi-p-config" data-fi-layout hidden></div>
+        <div class="fi-p-body"></div>
+      </div>`;
+    document.body.appendChild(panelEl);
+    try {
+      const raw = localStorage.getItem(PANEL_POS_KEY);
+      const pos = raw ? JSON.parse(raw) : null;
+      if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+        applyPanelPos(pos);
+      } else {
+        // 与 FishIdle HUD 同屏时，默认停靠在它的下方，避免两个面板重叠
+        const hudPanel = document.getElementById("fishidle-hud");
+        if (hudPanel) {
+          const rect = hudPanel.getBoundingClientRect();
+          if (rect.height > 0) {
+            const top = Math.min(Math.max(12, rect.bottom + 10), Math.max(12, window.innerHeight - 200));
+            panelEl.style.top = top + "px";
+            panelEl.style.right = "12px";
+            panelEl.style.left = "";
+          }
+        }
+      }
+    } catch (_) {}
+    panelCollapsed = (() => {
+      try {
+        return localStorage.getItem(PANEL_COLLAPSE_KEY) === "1";
+      } catch (_) {
+        return false;
+      }
+    })();
+    panelEl.querySelector(".fi-p-min").addEventListener("click", () => {
+      panelCollapsed = !panelCollapsed;
+      try {
+        localStorage.setItem(PANEL_COLLAPSE_KEY, panelCollapsed ? "1" : "0");
+      } catch (_) {}
+      applyPanelCollapsed();
+    });
+    panelEl.querySelector(".fi-p-pip").addEventListener("click", togglePanelPip);
+    panelEl.querySelector(".fi-p-bar").addEventListener("click", () => setPanelModule("legacyBar", !HUD_MODULES.legacyBar));
+    panelEl.querySelector(".fi-p-cfg").addEventListener("click", () => {
+      const host = panelEl.querySelector(".fi-p-config");
+      if (!host) return;
+      const show = host.hidden;
+      host.hidden = !show;
+      panelEl.querySelector(".fi-p-cfg").style.opacity = show ? "1" : ".7";
+      if (show) renderLayoutConfigs();
+    });
+    panelEl.querySelector(".fi-p-ka").addEventListener("click", () => setKeepAlive(!keepAlive.on));
+    panelEl.querySelector(".fi-p-close").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      saveHudHidden(true);
+      applyHudHidden(panelEl);
+    });
+    panelEl.querySelector(".fi-p-restore").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      saveHudHidden(false);
+      applyHudHidden(panelEl);
+    });
+    bindPanelDrag();
+    applyPanelCollapsed();
+    applyPanelHidden();
+    syncKeepAliveUi();
+    syncPipBtn();
+    renderLayoutConfigs();
+    syncLegacyBtn();
+    return panelEl;
+  }
+  async function togglePanelPip() {
+    if (document.pictureInPictureElement) {
+      const ours = !!(pipVideo && document.pictureInPictureElement === pipVideo);
+      try {
+        await document.exitPictureInPicture();
+      } catch (_) {}
+      // 如果当前是别的窗口（例如 FishIdle HUD 的小窗），关掉后继续打开本面板的小窗
+      if (ours) return;
+    }
+    try {
+      pipCanvas = document.createElement("canvas");
+      pipCanvas.width = PIP_W * PIP_SCALE;
+      pipCanvas.height = 220 * PIP_SCALE;
+      pipStream = pipCanvas.captureStream(2);
+      pipCtx = pipCanvas.getContext("2d");
+      pipVideo = document.createElement("video");
+      pipVideo.muted = true;
+      pipVideo.playsInline = true;
+      pipVideo.autoplay = true;
+      pipVideo.style.cssText = "position:fixed;left:-9999px;width:1px;height:1px;";
+      pipVideo.srcObject = pipStream;
+      pipVideo.addEventListener("leavepictureinpicture", cleanupPanelPip);
+      document.body.appendChild(pipVideo);
+      drawPanelPip(buildPanelModel());
+      await pipVideo.play();
+      await pipVideo.requestPictureInPicture();
+      syncPipBtn();
+    } catch (e) {
+      cleanupPanelPip();
+      pipError = { text: "置顶失败: " + (e?.message || e?.name || "不支持"), until: Date.now() + 5000 };
+    }
+  }
+  function cleanupPanelPip() {
+    if (pipStream) pipStream.getTracks().forEach((t) => t.stop());
+    if (pipVideo) pipVideo.remove();
+    pipVideo = null;
+    pipCanvas = null;
+    pipCtx = null;
+    pipStream = null;
+    syncPipBtn();
+  }
+  function drawPanelPip(m) {
+    if (!pipCtx || !pipCanvas) return;
+    const W = PIP_W;
+    const PAD = 12;
+    const LH = 20;
+    const lines = [{ text: "⚔ 战斗统计" + (m.status ? `  ${m.status}` : ""), font: "600 13px system-ui", color: "#dfe6f0" }];
+    if (m.alert) lines.push({ banner: alertText(m.alert) });
+    if (m.empty) lines.push({ text: m.empty, font: "12px system-ui", color: "rgba(223,230,240,.5)" });
+    for (const s of m.sections) {
+      lines.push({ text: s.title, font: "10px system-ui", color: "rgba(223,230,240,.45)", gap: 8 });
+      for (const r of s.rows) {
+        lines.push({
+          text: String(r.label),
+          value: String(r.value),
+          font: "12px system-ui",
+          color: r.stale ? "rgba(223,230,240,.5)" : "rgba(223,230,240,.8)",
+          vcolor: r.accent ? r.accentColor || "#7fd4a0" : "#dfe6f0",
+        });
+      }
+    }
+    const H = Math.min(680, 34 + lines.length * LH + PAD * 2 + 8);
+    if (pipCanvas.height !== H * PIP_SCALE) pipCanvas.height = H * PIP_SCALE;
+    const c = pipCtx;
+    c.setTransform(PIP_SCALE, 0, 0, PIP_SCALE, 0, 0);
+    c.fillStyle = "#10141c";
+    c.fillRect(0, 0, W, H);
+    let y = PAD + 4;
+    for (const l of lines) {
+      if (l.gap) y += l.gap;
+      if (l.banner) {
+        c.fillStyle = "#b91c1c";
+        c.fillRect(PAD - 4, y, W - (PAD - 4) * 2, LH);
+        c.fillStyle = "#fff";
+        c.font = "700 12px system-ui";
+        c.textBaseline = "middle";
+        const tw = c.measureText(l.banner).width;
+        c.fillText(l.banner, (W - tw) / 2, y + LH / 2);
+        y += LH;
+        continue;
+      }
+      c.font = l.font;
+      c.fillStyle = l.color;
+      c.textBaseline = "middle";
+      c.fillText(l.text, PAD, y + LH / 2);
+      if (l.value) {
+        c.fillStyle = l.vcolor;
+        const labelW = c.measureText(l.text).width;
+        const avail = Math.max(40, W - PAD * 2 - labelW - 10);
+        const vw = Math.min(c.measureText(l.value).width, avail);
+        c.fillText(l.value, W - PAD - vw, y + LH / 2, avail);
+      }
+      y += LH;
+    }
+  }
+  function renderPanelPip(m) {
+    if (!pipCtx || !pipVideo || document.pictureInPictureElement !== pipVideo) return;
+    drawPanelPip(m);
+  }
+  function renderCombatPanel(m) {
+    if (!HUD_MODULES.panel) {
+      removePanel();
+      return;
+    }
+    m = m || buildPanelModel();
+    const el = ensurePanel();
+    if (!el) return;
+    const statusEl = el.querySelector(".fi-p-status");
+    if (statusEl && m.status !== panelLastStatus) {
+      statusEl.textContent = m.status;
+      panelLastStatus = m.status;
+    }
+    const banner = m.alert ? `<div class="fi-p-alert">${escHtml(alertText(m.alert))}</div>` : "";
+    const html = banner + (m.empty
+      ? `<div class="fi-p-empty">${escHtml(m.empty)}</div>`
+      : m.sections.map(panelSection).join(""));
+    const body = el.querySelector(".fi-p-body");
+    if (body && html !== panelLastHtml) {
+      const scrollTop = body.scrollTop; // 内容每 700ms 刷新时保留滚动位置
+      body.innerHTML = html;
+      body.scrollTop = scrollTop;
+      panelLastHtml = html;
+    }
+    applyPanelHidden();
+    applyPanelCollapsed();
+    syncKeepAliveUi();
+    syncPipBtn();
+    syncLegacyBtn();
+    renderPanelPip(m);
+  }
+  function updateCombatPanel() {
+    if (!document.body) return;
+    // 保持活跃：顺便清理后台堆积的战斗特效（与 FishIdle HUD 相同的处理）
+    if (keepAlive.on && document.hidden) {
+      try {
+        getPiniaStore("combatVfx")?.prune?.();
+      } catch (_) {}
+    }
+    if (!HUD_MODULES.panel && !HUD_MODULES.deathAlert) {
+      if (panelEl) removePanel();
+      return;
+    }
+    const hasData = state.combat.active || state.hubFrameAt || state.authFailAt ||
+      (state.combat.startedAt && state.combat.endedAt);
+    if (!hasData) {
+      if (!HUD_MODULES.panel && panelEl) removePanel();
+      return;
+    }
+    const m = buildPanelModel();
+    applyPanelTitle(m.alert, Date.now());
+    if (!HUD_MODULES.panel) {
+      if (panelEl) removePanel();
+      return;
+    }
+    renderCombatPanel(m);
+  }
+  function removePanel() {
+    if (pipVideo && document.pictureInPictureElement === pipVideo) {
+      try {
+        document.exitPictureInPicture().catch(() => {});
+      } catch (_) {}
+    }
+    if (panelEl) panelEl.remove();
+    panelEl = null;
+    panelLastHtml = null;
+    panelLastStatus = null;
+  }
+  function hideLegacyHud() {
+    const hud = document.getElementById("fi-combat-hud");
+    if (hud) hud.style.display = "none";
+  }
+  // ---- v5.1.0：显示内容组合 / 顶部紧凑条 / 伤害口径 ----
+  function syncLegacyBtn() {
+    if (!panelEl) return;
+    const btn = panelEl.querySelector(".fi-p-bar");
+    if (!btn) return;
+    btn.style.opacity = HUD_MODULES.legacyBar ? "1" : ".55";
+    btn.style.color = HUD_MODULES.legacyBar ? "#7fd4a0" : "";
+    btn.title = HUD_MODULES.legacyBar
+      ? "顶部紧凑战斗条：开（点击关闭）"
+      : "顶部紧凑战斗条：关（点击打开）";
+  }
+  function syncModuleCheckboxes() {
+    document.querySelectorAll("input[data-fi-module]").forEach((cb) => {
+      const key = cb.dataset.fiModule;
+      if (key && key in HUD_MODULES) cb.checked = !!HUD_MODULES[key];
+    });
+  }
+  function layoutConfigHtml() {
+    const chips = Object.entries(LAYOUT_PRESETS)
+      .map(([key, p]) =>
+        `<button type="button" class="fi-cfg-chip${hudLayout.preset === key ? " active" : ""}" data-fi-preset="${key}">${p.label}</button>`)
+      .join("");
+    const groups = HUD_GROUPS.map(
+      (g) =>
+        `<label class="fi-cfg-group" title="${g.desc}"><input type="checkbox" data-fi-group="${g.key}"${hudLayout.groups[g.key] ? " checked" : ""}><span>${g.label}</span></label>`
+    ).join("");
+    return `<div class="fi-cfg-head">显示内容 <span>组合可一键切换，也可单独勾选</span></div>
+      <div class="fi-cfg-chips">${chips}</div>
+      <div class="fi-cfg-groups">${groups}</div>
+      <div class="fi-cfg-foot">
+        <label title="关闭时与游戏内战斗统计一致（有效伤害，不含溢出）"><input type="checkbox" data-fi-raw${hudLayout.rawDamage ? " checked" : ""}> 伤害含溢出</label>
+        <button type="button" class="fi-cfg-btn" data-fi-bar>顶部紧凑战斗条：${HUD_MODULES.legacyBar ? "开" : "关"}</button>
+        <button type="button" class="fi-cfg-btn" data-fi-reset>重置统计</button>
+      </div>`;
+  }
+  function renderLayoutConfigs() {
+    injectPanelStyle();
+    const html = layoutConfigHtml();
+    document.querySelectorAll("[data-fi-layout]").forEach((el) => {
+      const scrollTop = el.scrollTop;
+      el.innerHTML = html;
+      el.scrollTop = scrollTop;
+    });
+    syncModuleCheckboxes();
+    syncLegacyBtn();
+  }
+  function refreshPanelNow() {
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel();
+  }
+  function setLayoutPreset(name) {
+    if (!LAYOUT_PRESETS[name]) return;
+    if (name !== "custom") {
+      const gs = LAYOUT_PRESETS[name].groups || [];
+      for (const g of HUD_GROUPS) hudLayout.groups[g.key] = gs.includes(g.key);
+    }
+    hudLayout.preset = name;
+    persistLayout();
+    renderLayoutConfigs();
+    refreshPanelNow();
+  }
+  function setLayoutGroup(key, on) {
+    if (!(key in hudLayout.groups)) return;
+    hudLayout.groups[key] = !!on;
+    hudLayout.preset = "custom";
+    persistLayout();
+    renderLayoutConfigs();
+    refreshPanelNow();
+  }
+  function setLayoutRaw(on) {
+    hudLayout.rawDamage = !!on;
+    persistLayout();
+    renderLayoutConfigs();
+    refreshPanelNow();
+  }
+  document.addEventListener(
+    "click",
+    (e) => {
+      const preset = e.target.closest?.("[data-fi-preset]");
+      if (preset) {
+        e.preventDefault();
+        e.stopPropagation();
+        setLayoutPreset(preset.dataset.fiPreset);
+        return;
+      }
+      const bar = e.target.closest?.("[data-fi-bar]");
+      if (bar) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPanelModule("legacyBar", !HUD_MODULES.legacyBar);
+        return;
+      }
+      const reset = e.target.closest?.("[data-fi-reset]");
+      if (reset) {
+        e.preventDefault();
+        e.stopPropagation();
+        resetCombatMeter();
+      }
+    },
+    true
+  );
+  document.addEventListener(
+    "change",
+    (e) => {
+      const group = e.target.closest?.("[data-fi-group]");
+      if (group) {
+        setLayoutGroup(group.dataset.fiGroup, group.checked);
+        return;
+      }
+      const raw = e.target.closest?.("[data-fi-raw]");
+      if (raw) setLayoutRaw(raw.checked);
+    },
+    true
+  );
+  // 油猴菜单也能开关顶部紧凑条 / 切换显示组合（不必进游戏设置页）
+  if (typeof GM_registerMenuCommand === "function") {
+    GM_registerMenuCommand("悬浮面板：开/关", () => {
+      setPanelModule("panel", !HUD_MODULES.panel);
+    });
+    GM_registerMenuCommand("顶部紧凑战斗条：开/关", () => {
+      setPanelModule("legacyBar", !HUD_MODULES.legacyBar);
+    });
+    GM_registerMenuCommand("HUD 显示组合：极简 → 标准 → 完整 → 收益（点击切换）", () => {
+      const i = LAYOUT_PRESET_ORDER.indexOf(hudLayout.preset);
+      setLayoutPreset(LAYOUT_PRESET_ORDER[(i + 1) % LAYOUT_PRESET_ORDER.length]);
+      console.log("[FishIdle战斗] HUD 组合：" + LAYOUT_PRESETS[hudLayout.preset].label);
+    });
+  }
+  function applyPanelModules() {
+    syncKeepAliveUi();
+    if (!HUD_MODULES.panel) removePanel();
+    if (!HUD_MODULES.hitRate) document.getElementById("fi-hit-rate")?.remove();
+    if (!HUD_MODULES.skillXph) document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
+    if (!HUD_MODULES.chatRepeat) document.querySelectorAll(".fi-repeat-btn").forEach((n) => n.remove());
+    if (!HUD_MODULES.deathAlert) applyPanelTitle(null, Date.now());
+    if (HUD_MODULES.legacyBar) {
+      const hud = document.getElementById("fi-combat-hud");
+      if (hud) hud.style.display = "";
+      // 打开/关闭顶部条后立刻生效，不等下一次 700ms 轮询
+      if (state.combat.active) renderCombatHud();
+      else paintIdleHud();
+    } else {
+      hideLegacyHud();
+    }
+    syncModuleCheckboxes();
+    syncLegacyBtn();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel();
+  }
+  function setPanelModule(key, on) {
+    if (!(key in HUD_MODULES)) return;
+    HUD_MODULES[key] = !!on;
+    try {
+      localStorage.setItem(HUD_MODULES_LS, JSON.stringify(HUD_MODULES));
+    } catch (_) {}
+    applyPanelModules();
+    renderLayoutConfigs();
+  }
+  // ---- v5.0.0：游戏设置页里的“战斗统计”模块开关（参考 FishIdle HUD 设置页） ----
+  const SETTINGS_TAB_ID = "fi-settings-tab";
+  const SETTINGS_PANE_ID = "fi-settings-pane";
+  let settingsTabOn = false;
+  let settingsTabBack = null;
+  function setSettingsTab(on) {
+    if (on && !settingsTabOn) {
+      settingsTabBack =
+        [...document.querySelectorAll(".settings-panel .sidebar-tab.active")].find((t) => t.id !== SETTINGS_TAB_ID) ?? null;
+      settingsTabBack?.classList.remove("active");
+    }
+    if (!on && settingsTabBack) {
+      settingsTabBack.classList.add("active");
+      settingsTabBack = null;
+    }
+    settingsTabOn = on;
+    document.getElementById(SETTINGS_TAB_ID)?.classList.toggle("active", on);
+    const pane = document.getElementById(SETTINGS_PANE_ID);
+    if (pane) {
+      // 用 hidden 属性 + !important CSS 兜底，避免 FishIdle HUD 的设置页把本面板放出来
+      pane.hidden = !on;
+      pane.style.display = on ? "" : "none";
+    }
+    const content = document.querySelector(".settings-panel .settings-content");
+    if (content) {
+      for (const child of content.children) {
+        if (child.id === SETTINGS_PANE_ID) continue;
+        // 其它脚本（如 FishIdle HUD）的设置面板：只在激活本页时隐藏，
+        // 取消激活时交给它自己恢复，避免把对方的设置页放出来。
+        if (child.id && child.id.endsWith("-settings-pane")) {
+          if (on) child.style.display = "none";
+          continue;
+        }
+        child.style.display = on ? "none" : "";
+      }
+    }
+  }
+  function installSettingsTab() {
+    const sidebar = document.querySelector(".settings-panel .settings-sidebar");
+    const content = document.querySelector(".settings-panel .settings-content");
+    const native = sidebar ? [...sidebar.querySelectorAll(".sidebar-tab")] : [];
+    if (!content || !native.length || document.getElementById(SETTINGS_TAB_ID)) return;
+    // 设置页重渲染后可能只剩下旧面板而标签被移除，先清掉再重建，避免重复 id
+    document.getElementById(SETTINGS_PANE_ID)?.remove();
+    setSettingsTab(false);
+    const tab = native[0].cloneNode(true);
+    tab.id = SETTINGS_TAB_ID;
+    tab.classList.remove("active");
+    const label = tab.querySelector(".tab-label");
+    if (label) label.textContent = "战斗统计";
+    const use = tab.querySelector("use");
+    if (use && document.getElementById("icon-magic")) use.setAttribute("xlink:href", "#icon-magic");
+    tab.addEventListener("click", () => setSettingsTab(true));
+    native[native.length - 1].after(tab);
+    const pane = document.createElement("div");
+    const host = content.firstElementChild;
+    const scopes = (host?.getAttributeNames() ?? []).filter((n) => n.startsWith("data-v-"));
+    pane.id = SETTINGS_PANE_ID;
+    pane.className = host?.className ?? "";
+    for (const n of scopes) pane.setAttribute(n, "");
+    pane.hidden = true;
+    pane.style.display = "none";
+    if (!document.getElementById("fi-settings-style")) {
+      const st = document.createElement("style");
+      st.id = "fi-settings-style";
+      st.textContent = "#fi-settings-pane[hidden] { display: none !important; }";
+      (document.head || document.documentElement).appendChild(st);
+    }
+    const sc = scopes.map((n) => `${n}=""`).join(" ");
+    pane.innerHTML = `<section class="section" ${sc}>
+        <div class="section-title" ${sc}>战斗统计 HUD</div>
+        <p class="hint" ${sc}>按模块开关，改动立即生效，并保存在本浏览器里。顶部紧凑战斗条和显示组合在下方设置。</p>
+        ${HUD_MODULE_DEFS.map((m) => `<label class="settings-option">
+          <input class="settings-check" type="checkbox" data-fi-module="${m.key}"${HUD_MODULES[m.key] ? " checked" : ""}>
+          <span ${sc}><strong ${sc}>${m.label}</strong><span class="hint" style="display:block;margin-top:2px;" ${sc}>${m.desc}</span></span>
+        </label>`).join("")}
+        <div style="margin-top:14px;padding-top:10px;border-top:1px solid rgba(255,255,255,.08);" data-fi-layout></div>
+      </section>`;
+    pane.addEventListener("change", (e) => {
+      const key = e.target?.dataset?.fiModule;
+      if (key && key in HUD_MODULES) setPanelModule(key, e.target.checked);
+    });
+    content.appendChild(pane);
+    renderLayoutConfigs();
+  }
+  document.addEventListener(
+    "click",
+    (e) => {
+      const t = e.target.closest?.(".settings-panel .sidebar-tab");
+      if (t && t.id !== SETTINGS_TAB_ID && settingsTabOn) setSettingsTab(false);
+    },
+    true
+  );
+  let navInstallTimer = 0;
+  const panelObserver = new MutationObserver(() => {
+    // 防抖重试：等这一批 DOM 变更稳定后再安装，避免设置页刚渲染时被节流漏掉
+    if (navInstallTimer) return;
+    navInstallTimer = setTimeout(() => {
+      navInstallTimer = 0;
+      try {
+        installSettingsTab();
+      } catch (_) {}
+    }, 400);
+  });
+  try {
+    panelObserver.observe(document.documentElement, { childList: true, subtree: true });
+  } catch (_) {}
+  window.addEventListener("resize", () => {
+    if (!panelEl) return;
+    const rect = panelEl.getBoundingClientRect();
+    applyPanelPos({ x: rect.left, y: rect.top });
+  });
+
+  setInterval(() => {
+    if (!document.body) return;
+    if (state.combat.active && gameInCombatUi() === false) stopCombatMeter();
+    if (state.combat.active) {
+      scrapeCombatPotionQty();
+      fetchPotionSlots(false);
+    }
+    if (HUD_MODULES.legacyBar) {
+      if (state.combat.active) renderCombatHud();
+      else paintIdleHud(); // v4.4.0：未开战时也刷新连接/登录状态提示
+    } else {
+      hideLegacyHud();
+    }
+    if (HUD_MODULES.hitRate) paintHitRatePanel();
+    else document.getElementById("fi-hit-rate")?.remove();
+    if (HUD_MODULES.skillXph) paintCombatSkillXph();
+    else document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
+    if (HUD_MODULES.chatRepeat) paintRepeatButtons();
+    else document.querySelectorAll(".fi-repeat-btn").forEach((n) => n.remove());
+    updateCombatPanel(); // v5.0.0：HUD 面板
+  }, 700);
+})();
