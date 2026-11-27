@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 战斗统计
 // @namespace    fishidle-market-tracker
-// @version      5.4.1
-// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币/按怪命中率/组队分块；技能书掉落提示（自己与队友，浮层/面板/顶栏/画中画/标题/可选提示音）；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
+// @version      5.5.1
+// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币/按怪命中率/组队分块；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
 // @match        https://fishidle.com/*
 // @match        https://*.fishidle.com/*
 // @run-at       document-start
@@ -58,6 +58,18 @@
 // 15) v5.4.1 队友技能书提示：自己的和队友的战利品都识别，浮层/顶栏/画中画按掉落者显示；
 //     面板本场统计区分“自己 / 队友”数量，队友掉落不显示自己的背包与已学状态（客户端拿不到队友数据）；
 //     同时扫描 PartyCombatState 里的 loot 事件。
+// 16) v5.4.2 修复与校准：
+//     ① 技能书名称改为按线上公开物品目录 /api/items 的 itemId 补全；运行时 spellDefs 缺少
+//        skillBookItemId 时不再一直显示“技能书 #900051”，目录返回后自动补全已显示的记录，
+//        并用书名反查技能（学习状态）；
+//     ② 药剂剩余时间改用游戏槽位的 currentPotionStartedAt + cooldown（结合 combatUpcoming 最近一次
+//        开始时间）计算，不再用“战斗开始至今的平均消耗”；同时修复接口/UI 更新时序造成的库存回跳，
+//        保留 DOM 抓取时被丢掉的计时字段。
+// 17) v5.5.0 T8 超稀有掉落提示：hook 游戏自己的“最近掉落”回调，按 isRare + tier 8 识别；
+//     队友掉落用 loot 事件 + 当前 T8 超稀有 ID 兜底。提示复用技能书的浮层/面板/顶栏/画中画/标题，
+//     颜色改为紫色，并在面板新增“T8 超稀有”分区；开关放在 ⚙ 里（提示/提示音/分区）。
+// 18) v5.5.1 名称显示：技能书/T8 超稀有的面板明细按掉落者累计并显示队友名字；
+//     伤害与队伍表里的自己改用角色名，取不到名字时才退回“自己”。
 (function () {
   "use strict";
   const RS = "\x1e";
@@ -540,6 +552,15 @@
       recent: [], // [{ at, itemId, qty, name, spellId, tier, ownerId, ownerName, self }]
       seen: new Map(), // 去重：key -> 时间戳
     },
+    // v5.5.0：T8 超稀有掉落记录
+    rares: {
+      sessionTotal: 0,
+      sessionSelf: 0,
+      sessionTeam: 0,
+      sessionByItem: {}, // itemId -> { itemId, name, qty, selfQty, teamQty, tier }
+      recent: [], // [{ at, itemId, qty, name, tier, ownerId, ownerName, self }]
+      seen: new Map(),
+    },
   };
   let DEBUG = false; // v4.3.0 调试模式：油猴菜单切换，控制台输出收到的消息
   try {
@@ -551,7 +572,22 @@
     console.error("[FishIdle战斗] WebSocket 挂钩失败", err);
   }
   watchNegotiate(); // v4.4.0：监听 negotiate 返回码，401/403 时给出明确提示
-  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.4.1 · messagepack 协议 · HUD 面板 · 技能书提示）", location.href);
+  // v5.4.2：延后加载线上物品目录，避免和游戏启动抢带宽；掉书时若尚未加载完，稍后会自动补名称
+  setTimeout(() => loadBookCatalog(), 1200);
+  // v5.5.0：尽早 hook 游戏自己的“最近掉落”回调，拿到 isRare/tier/name 判断 T8 超稀有
+  let dropHookTimer = setInterval(() => {
+    if (hookDropToasts() && dropHookTimer) {
+      clearInterval(dropHookTimer);
+      dropHookTimer = null;
+    }
+  }, 300);
+  setTimeout(() => {
+    if (dropHookTimer) {
+      clearInterval(dropHookTimer);
+      dropHookTimer = null;
+    }
+  }, 30000);
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.5.1 · messagepack 协议 · HUD 面板 · 技能书/超稀有提示）", location.href);
   function emptyCombat(active) {
     return {
       active,
@@ -863,6 +899,7 @@
     if (msg.target === "CombatPotionSlotsUpdated") {
       ingestPotionSlotsArg(arg);
       if (state.combat.active) renderCombatHud();
+      if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
       return;
     }
     if (msg.target === "ChatHistory") {
@@ -980,6 +1017,9 @@
     state.combat.currentGold = state.lastGold || 0;
     state.potions.watch = {};
     resetBookSession(); // v5.4.0：新一场技能书计数从 0 开始
+    resetRareSession(); // v5.5.0：新一场超稀有计数从 0 开始
+    hookDropToasts();
+    if (bookCatalogState === "idle" || bookCatalogState === "failed") loadBookCatalog();
     ensureFighter(characterId(), "");
     fetchPotionSlots(true);
     renderCombatHud();
@@ -1001,7 +1041,7 @@
     if (hud) paintIdleHud(hud);
     document.getElementById("fi-hit-rate")?.remove();
     document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
   }
   function resetCombatMeter(e) {
     e?.preventDefault();
@@ -1016,6 +1056,7 @@
     state.combat.currentGold = state.lastGold || 0;
     state.combat.gold = 0;
     resetBookSession(); // v5.4.0：重置统计同时清空本场技能书计数
+    resetRareSession(); // v5.5.0：重置统计同时清空本场超稀有计数
     prevOrder.forEach((id) => ensureFighter(id, prevFighters[id]?.name, prevFighters[id]?.type));
     Object.values(state.potions.watch).forEach((w) => {
       w.used = 0;
@@ -1023,7 +1064,7 @@
       w.calcAt = 0;
     });
     renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel(); // v5.0.0：重置后 HUD 立即刷新
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel(); // v5.0.0：重置后 HUD 立即刷新
   }
   function characterId() {
     const url = state.ws?.url || "";
@@ -1039,13 +1080,20 @@
       : arg.slots || arg.Slots || arg.items || arg.Items || [];
     if (!Array.isArray(list)) return;
     const now = Date.now();
-    const started = state.combat.startedAt || now;
-    list.forEach((raw) => {
-      const slot = normalizePotionSlot(raw);
+    // 重置统计后从重置时刻算速率，不能用战斗最初开始时刻
+    const started = state.combat.resetAt || state.combat.startedAt || now;
+    const norm = list.map(normalizePotionSlot).filter(Boolean);
+    norm.forEach((slot) => {
       if (!slot || slot.slotNumber == null) return;
       let w = state.potions.watch[slot.slotNumber];
-      if (!w) {
-        w = state.potions.watch[slot.slotNumber] = { qty: slot.qty, used: 0, eta: 0, calcAt: 0 };
+      if (!w || (w.itemId != null && slot.itemId != null && String(w.itemId) !== String(slot.itemId))) {
+        w = state.potions.watch[slot.slotNumber] = {
+          itemId: slot.itemId,
+          qty: slot.qty,
+          used: 0,
+          eta: 0,
+          calcAt: 0,
+        };
       } else if (slot.qty < w.qty) {
         w.used += w.qty - slot.qty;
         w.qty = slot.qty;
@@ -1054,12 +1102,20 @@
           w.eta = slot.qty * (elapsed / w.used);
           w.calcAt = now;
         }
+      } else if (slot.qty > w.qty) {
+        // 战斗中库存一般只减不增；较大的值通常是接口/UI 更新时序不同步的旧值，
+        // 不能让它回跳，否则会把已消耗的药剂算回来，剩余时间越算越长。
+        if (state.combat.active && w.qty > 0) {
+          slot.qty = w.qty;
+        } else {
+          w.qty = slot.qty;
+        }
       } else {
         w.qty = slot.qty;
       }
+      if (w.itemId == null) w.itemId = slot.itemId;
     });
-    const next = list.map(normalizePotionSlot).filter(Boolean);
-    if (next.length) state.potions.slots = next;
+    if (norm.length) state.potions.slots = norm;
   }
   function normalizePotionSlot(row) {
     if (!row || typeof row !== "object") return null;
@@ -1070,6 +1126,13 @@
       qty,
       unlocked: pick(row, "unlocked", "Unlocked") !== false,
       itemId: pick(row, "itemId", "ItemId"),
+      // v5.4.2：游戏自带的药剂计时字段，用于精确算“耗尽剩余时间”
+      currentPotionStartedAt: pick(row, "currentPotionStartedAt", "CurrentPotionStartedAt"),
+      pausedRemainingSeconds: Number(pick(row, "pausedRemainingSeconds", "PausedRemainingSeconds") ?? 0) || 0,
+      effectDuration: Number(pick(row, "effectDuration", "EffectDuration") ?? 0) || 0,
+      cooldown: Number(pick(row, "cooldown", "Cooldown") ?? 0) || 0,
+      profession: pick(row, "profession", "Profession"),
+      itemCategory: pick(row, "itemCategory", "ItemCategory"),
     };
   }
   function scrapeCombatPotionQty() {
@@ -1084,11 +1147,10 @@
     });
     if (!qtys.length) return;
     if (named.length) {
+      // 保留 currentPotionStartedAt / cooldown 等计时字段，否则每次 DOM 抓取都会把精确 ETA 抹掉
       ingestPotionSlotsArg(named.map((s, i) => ({
-        slotNumber: s.slotNumber,
+        ...s,
         itemName: s.name,
-        itemId: s.itemId,
-        unlocked: s.unlocked,
         inventoryQuantity: qtys[i] != null ? qtys[i] : s.qty,
       })));
       return;
@@ -1116,9 +1178,39 @@
       if (!res.ok) return;
       ingestPotionSlotsArg(await res.json());
       if (state.combat.active) renderCombatHud();
+      if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
     } catch (_) {}
   }
   function potionEta(slot) {
+    if (!slot) return 0;
+    const qty = Math.max(0, Number(slot.qty) || 0);
+    if (qty <= 0) return 0;
+    const cd = Number(slot.cooldown) || 0;
+    let qtyLeft = qty;
+    let startMs = slot.currentPotionStartedAt
+      ? new Date(slot.currentPotionStartedAt).getTime()
+      : NaN;
+    // 游戏自己的 combatUpcoming 里保存了最近一次药剂开始时间；
+    // 服务端槽位数据有时滞后一帧，用它补上并把数量按游戏 UI 的口径减 1。
+    try {
+      const upcoming = getPiniaStore("combatUpcoming");
+      const latest = upcoming?.potionStartedAt?.(slot.itemId, Date.now());
+      if (
+        latest &&
+        Number.isFinite(latest.startsAtMs) &&
+        (!Number.isFinite(startMs) || latest.startsAtMs > startMs + 150)
+      ) {
+        startMs = latest.startsAtMs;
+        qtyLeft = Math.max(0, qtyLeft - 1);
+      }
+    } catch (_) {}
+    if (cd > 0 && Number.isFinite(startMs) && qtyLeft > 0) {
+      const elapsed = Math.max(0, (Date.now() - startMs) / 1000);
+      // qtyLeft 瓶按 cooldown 逐瓶消耗；当前这瓶从 startMs 起算
+      const eta = elapsed >= cd ? Math.max(0, (qtyLeft - 1) * cd) : qtyLeft * cd - elapsed;
+      if (Number.isFinite(eta)) return Math.max(0, Math.min(eta, 86400 * 30));
+    }
+    // 没有 cooldown/开始时间时才退回“本场平均消耗速率”
     const w = state.potions.watch[slot.slotNumber];
     if (!w || w.used <= 0 || !w.calcAt) return 0;
     return Math.max(0, w.eta - (Date.now() - w.calcAt) / 1000);
@@ -1133,10 +1225,9 @@
     state.potions.slots.forEach((slot) => {
       if (!slot || !slot.itemId || !slot.unlocked) return;
       if (slot.qty <= 0) return;
-      const w = state.potions.watch[slot.slotNumber];
       const eta = potionEta(slot);
       let bit = `${shortPotionName(slot.name)}×${slot.qty}`;
-      if (w && w.used > 0) bit += ` ${fmtEta(eta)}`;
+      if (eta > 0) bit += ` 剩 ${fmtSpan(eta)}`;
       parts.push(bit);
     });
     return parts.length ? `药 ${parts.join(" · ")}` : "";
@@ -1444,6 +1535,111 @@
     const text = String(name || "").trim();
     return text.replace(BOOK_NAME_RE, "").trim() || text || "技能书";
   }
+  // v5.4.2：游戏运行时不一定保留 spellDefs.skillBookItemId，导致只能显示“技能书 #900051”。
+  // 这里额外读取公开的线上物品目录 /api/items，用 itemId 反查真实名称。
+  const bookCatalog = new Map();
+  const itemCatalog = new Map();
+  let bookCatalogState = "idle";
+  let bookCatalogTriedAt = 0;
+  // v5.5.0：当前线上 T8 超稀有材料 ID；客户端 hook 也会用 isRare 识别，
+  // 这里用于队友掉落和 hook 尚未安装时的兜底。
+  const ULTRA_T8_IDS = new Set([
+    113, 114, 115, 118,
+    119, 120, 121, 122, 123, 124,
+    125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
+  ]);
+  function spellByName(name) {
+    const target = shortBookName(name || "");
+    if (!target) return null;
+    const g = getGameStore();
+    for (const key of ["spellDefs", "spells"]) {
+      const list = g?.[key];
+      if (!Array.isArray(list)) continue;
+      const hit = list.find((s) => s && String(s.name || "").trim() === target);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  function bookDisplayName(itemId, fallback) {
+    return bookCatalog.get(Number(itemId))?.name || fallback;
+  }
+  function itemDisplayName(itemId, fallback) {
+    return itemCatalog.get(Number(itemId))?.name || fallback || `T8 #${itemId}`;
+  }
+  function isT8UltraRareItem(itemId) {
+    return ULTRA_T8_IDS.has(Number(itemId));
+  }
+  function isT8RareItem(itemId) {
+    if (isT8UltraRareItem(itemId)) return true;
+    const info = itemCatalog.get(Number(itemId));
+    return !!info && Number(info.tier) === 8 && info.quality === "Rare";
+  }
+  function enrichBookRecords() {
+    if (!bookCatalog.size) return;
+    const apply = (rec) => {
+      const cat = bookCatalog.get(Number(rec.itemId));
+      if (!cat) return;
+      if (cat.name) rec.name = cat.name;
+      if (cat.tier != null) rec.tier = cat.tier;
+      if (rec.spellId == null) {
+        const spell = spellByName(cat.name);
+        if (spell) rec.spellId = spell.id;
+      }
+    };
+    state.books.recent.forEach(apply);
+    Object.values(state.books.sessionByItem).forEach(apply);
+  }
+  function enrichRareRecords() {
+    if (!itemCatalog.size) return;
+    const apply = (rec) => {
+      const info = itemCatalog.get(Number(rec.itemId));
+      if (!info) return;
+      if (info.name) rec.name = info.name;
+      if (info.tier != null) rec.tier = info.tier;
+    };
+    state.rares.recent.forEach(apply);
+    Object.values(state.rares.sessionByItem).forEach(apply);
+  }
+  async function loadBookCatalog() {
+    if (bookCatalogState === "loading" || bookCatalogState === "ready") return;
+    const now = Date.now();
+    if (bookCatalogState === "failed" && now - bookCatalogTriedAt < 60000) return;
+    bookCatalogTriedAt = now;
+    bookCatalogState = "loading";
+    try {
+      const res = await fetch("/api/items", { headers: { Accept: "application/json" } });
+      if (!res || !res.ok) throw new Error(`HTTP ${res?.status || "?"}`);
+      const data = await res.json();
+      const items = Array.isArray(data?.items) ? data.items : [];
+      items.forEach((it) => {
+        if (!it || it.itemId == null) return;
+        const id = Number(it.itemId);
+        if (!Number.isFinite(id)) return;
+        const info = {
+          name: it.name || `#${id}`,
+          tier: it.tier ?? null,
+          quality: it.quality ?? null,
+          itemType: it.itemType ?? null,
+          category: it.category ?? null,
+        };
+        itemCatalog.set(id, info);
+        if (it.category === "SkillBook") {
+          bookCatalog.set(id, { name: info.name || `技能书 #${id}`, tier: info.tier });
+        }
+      });
+      bookCatalogState = itemCatalog.size ? "ready" : "failed";
+      if (itemCatalog.size) {
+        enrichBookRecords();
+        enrichRareRecords();
+        const toast = document.getElementById("fi-book-toast");
+        if (toast) toast.dataset.sig = ""; // 名称更新后强制重画
+        paintBookToast();
+        if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+      }
+    } catch (_) {
+      bookCatalogState = "failed";
+    }
+  }
   function skillBookDefs() {
     const g = getGameStore();
     const map = new Map();
@@ -1461,19 +1657,21 @@
   }
   function skillBookOfItem(itemId, name) {
     if (!Number.isFinite(itemId) || itemId <= 0) return null;
-    const spell = skillBookDefs().get(itemId) || null;
+    const cat = bookCatalog.get(itemId) || null;
+    // 优先 skillBookItemId 映射；运行时字段丢失时再用线上目录书名反查技能
+    const spell = skillBookDefs().get(itemId) || spellByName(cat?.name || name) || null;
     const named = isBookName(name);
     // 兜底范围：线上目录当前所有技能书都是 900001–900108，且该区间没有其他物品。
-    if (!spell && !named && !(itemId >= 900000 && itemId < 910000)) return null;
+    if (!cat && !spell && !named && !(itemId >= 900000 && itemId < 910000)) return null;
     return {
       itemId,
       spell,
-      name: named
+      name: cat?.name || (named
         ? String(name).trim()
         : spell?.name
           ? `技能书：${spell.name}`
-          : `技能书 #${itemId}`,
-      tier: spell?.tier ?? null,
+          : `技能书 #${itemId}`),
+      tier: cat?.tier ?? spell?.tier ?? null,
       spellId: spell?.id ?? null,
     };
   }
@@ -1547,9 +1745,20 @@
         Math.min(9999, Math.floor(Number(pick(item, "quantity", "Quantity") ?? 1)) || 1)
       );
       const book = skillBookOfItem(itemId, pick(item, "name", "Name"));
-      if (!book) return;
-      if (!claimLootDrop(entry, idx, itemId, qty, owner)) return;
-      noteSkillBookDrop(book, qty, owner);
+      if (book) {
+        if (!claimLootDrop(entry, idx, itemId, qty, owner)) return;
+        noteSkillBookDrop(book, qty, owner);
+        return;
+      }
+      if (isT8RareItem(itemId)) {
+        noteRareDrop({
+          itemId,
+          qty,
+          name: itemDisplayName(itemId, pick(item, "name", "Name")),
+          tier: 8,
+          owner,
+        });
+      }
     });
   }
   function noteSkillBookDrop(book, qty, owner) {
@@ -1566,12 +1775,14 @@
       qty: 0,
       selfQty: 0,
       teamQty: 0,
+      owners: {},
       spellId: book.spellId,
       tier: book.tier,
     });
     agg.qty += qty;
     if (isSelf) agg.selfQty += qty;
     else agg.teamQty += qty;
+    addOwnerQty(agg, owner, qty, isSelf);
     agg.name = book.name;
     agg.spellId = book.spellId;
     agg.tier = book.tier;
@@ -1594,13 +1805,151 @@
     playBookChime();
     paintBookToast();
     if (HUD_MODULES.legacyBar) renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
   }
   function resetBookSession() {
     state.books.sessionTotal = 0;
     state.books.sessionSelf = 0;
     state.books.sessionTeam = 0;
     state.books.sessionByItem = {};
+  }
+  // v5.5.1：按掉落者累计，面板明细可以显示队友名字
+  function addOwnerQty(agg, owner, qty, isSelf) {
+    if (!agg.owners) agg.owners = {};
+    const key = isSelf ? "__self" : String(owner?.id || owner?.name || "team");
+    const rec = agg.owners[key] || (agg.owners[key] = {
+      self: isSelf,
+      name: isSelf ? "自己" : owner?.name || "队友",
+      qty: 0,
+    });
+    rec.qty += qty;
+    if (!isSelf && rec.name === "队友" && owner?.name) rec.name = owner.name;
+  }
+  function ownerBreakdown(agg, limit = 3) {
+    const list = Object.values(agg?.owners || {}).sort(
+      (a, b) => (a.self === b.self ? 0 : a.self ? -1 : 1) || b.qty - a.qty
+    );
+    const parts = list.map((o) => `${o.self ? "自己" : o.name} ${o.qty}`);
+    if (parts.length > limit) return parts.slice(0, limit).join(" / ") + ` 等${list.length}人`;
+    return parts.join(" / ");
+  }
+  // ---- v5.5.0 T8 超稀有掉落 ----
+  function claimRareDrop(itemId, qty, owner) {
+    const now = Date.now();
+    const seen = state.rares.seen;
+    const key = `${owner?.id || ""}|${itemId}|${qty}`;
+    const prev = seen.get(key);
+    if (prev && now - prev < 2000) return false;
+    seen.set(key, now);
+    if (seen.size > 200) {
+      for (const [k, at] of seen) if (now - at > 10000) seen.delete(k);
+    }
+    return true;
+  }
+  function noteRareDrop(drop) {
+    const itemId = Number(drop?.itemId);
+    if (!Number.isFinite(itemId)) return false;
+    const qty = Math.max(1, Math.min(9999, Math.floor(Number(drop.qty) || 1)));
+    const owner = drop.owner || { id: characterId() || "", self: true, name: "" };
+    const isSelf = owner.self !== false;
+    if (!claimRareDrop(itemId, qty, owner)) return false;
+    const name = itemDisplayName(itemId, drop.name) || `T8 #${itemId}`;
+    const tier = Number(drop.tier) || 8;
+    const now = Date.now();
+    const s = state.rares;
+    const ownerName = isSelf ? "" : owner.name || "队友";
+    s.sessionTotal += qty;
+    if (isSelf) s.sessionSelf += qty;
+    else s.sessionTeam += qty;
+    const agg = s.sessionByItem[itemId] || (s.sessionByItem[itemId] = {
+      itemId,
+      name,
+      qty: 0,
+      selfQty: 0,
+      teamQty: 0,
+      owners: {},
+      tier,
+    });
+    agg.qty += qty;
+    if (isSelf) agg.selfQty += qty;
+    else agg.teamQty += qty;
+    addOwnerQty(agg, owner, qty, isSelf);
+    agg.name = name;
+    agg.tier = tier;
+    s.recent.unshift({
+      at: now,
+      itemId,
+      qty,
+      name,
+      tier,
+      ownerId: owner.id || "",
+      ownerName,
+      self: isSelf,
+    });
+    if (s.recent.length > 20) s.recent.length = 20;
+    console.log(
+      `[FishIdle战斗] ${isSelf ? "" : ownerName + " "}T8 超稀有：${name} ×${qty}` +
+        `（本场 ${s.sessionTotal} 个，自己 ${s.sessionSelf} / 队友 ${s.sessionTeam}）`
+    );
+    playRareChime();
+    paintBookToast();
+    if (HUD_MODULES.legacyBar) renderCombatHud();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) {
+      updateCombatPanel();
+    }
+    return true;
+  }
+  function resetRareSession() {
+    state.rares.sessionTotal = 0;
+    state.rares.sessionSelf = 0;
+    state.rares.sessionTeam = 0;
+    state.rares.sessionByItem = {};
+  }
+  // 游戏自己的最近掉落条目带 isRare/tier/name，hook 它最准确；
+  // 队友掉落不在这个回调里，由 loot 事件 + Ultra T8 ID 兜底。
+  const dropHookStores = typeof WeakSet === "function" ? new WeakSet() : null;
+  let dropHookLegacy = false;
+  function ingestRareChips(entries) {
+    if (!Array.isArray(entries)) return;
+    entries.forEach((e) => {
+      if (!e || e.kind !== "item") return;
+      if (Number(e.tier) !== 8) return;
+      if (!(e.isRare === true || isT8RareItem(e.itemId))) return;
+      if (e.category === "SkillBook") return;
+      const itemId = Number(e.itemId);
+      if (!Number.isFinite(itemId)) return;
+      const m = String(e.label || "").match(/×\s*(\d+)/);
+      const qty = Math.max(1, Math.min(9999, Number(m?.[1]) || 1));
+      noteRareDrop({
+        itemId,
+        qty,
+        name: e.name || itemDisplayName(itemId),
+        tier: 8,
+        owner: { id: characterId() || "", self: true, name: "" },
+      });
+    });
+  }
+  function hookDropToasts() {
+    const g = getGameStore();
+    if (!g) return false;
+    if (dropHookStores && dropHookStores.has(g)) return true;
+    if (!dropHookStores && dropHookLegacy) return true;
+    const orig = g.showRecentCombatDrops;
+    if (typeof orig !== "function") return false;
+    const wrapped = function (entries) {
+      try {
+        ingestRareChips(entries);
+      } catch (_) {}
+      return orig.apply(this, arguments);
+    };
+    try {
+      g.showRecentCombatDrops = wrapped;
+    } catch (_) {
+      return false;
+    }
+    if (dropHookStores) dropHookStores.add(g);
+    else dropHookLegacy = true;
+    return true;
   }
   function onCombatTick(arg) {
     if (!arg) return;
@@ -1643,7 +1992,7 @@
       return;
     }
     renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
   }
   function combatRate(total) {
     // v5.1.0：统一使用本轮渲染算好的有效时长（游戏 startedAt / 重置时刻），
@@ -1748,6 +2097,7 @@
       </div>
       <div class="fi-row fi-row-potion"></div>
       <div class="fi-row fi-row-book" style="display:none"></div>
+      <div class="fi-row fi-row-rare" style="display:none"></div>
     `;
     block.querySelector(".fi-reset").addEventListener("click", resetCombatMeter);
     block.querySelector(".fi-hide").addEventListener("click", (e) => {
@@ -1777,6 +2127,7 @@
     const list = fighterList();
     const selfId = String(characterId() || "");
     const bookModel = bookAlertModel(Date.now()); // v5.4.0：顶栏也显示最近 12 秒的技能书提示
+    const rareModel = rareAlertModel(Date.now()); // v5.5.0：T8 超稀有提示
     // v5.1.0：优先用游戏的 combatState.startedAt（与游戏内“战斗时长”完全一致），
     // 重置后以重置时刻为起点；旧版用 DOM 文本猜时长，容易抓错，导致秒伤不对。
     const elapsedSec = combatElapsedSec(gameCombatSnapshot());
@@ -1829,6 +2180,12 @@
         const showBook = isSelf && bookModel;
         bookEl.style.display = showBook ? "" : "none";
         if (showBook) bookEl.textContent = bookAlertText(bookModel);
+      }
+      const rareEl = block.querySelector(".fi-row-rare");
+      if (rareEl) {
+        const showRare = isSelf && rareModel;
+        rareEl.style.display = showRare ? "" : "none";
+        if (showRare) rareEl.textContent = rareAlertText(rareModel);
       }
     });
     while (wrap.children.length > list.length) wrap.lastChild.remove();
@@ -2143,6 +2500,13 @@
         flex-wrap: wrap;
         white-space: normal;
       }
+      #fi-combat-hud .fi-row-rare {
+        color: #c084fc;
+        font-size: 13px;
+        min-height: 1.2em;
+        flex-wrap: wrap;
+        white-space: normal;
+      }
       #fi-combat-hud .fi-name { color: #93c5fd; }
       #fi-combat-hud .fi-idle {
         color: #999;
@@ -2214,6 +2578,7 @@
         }
         #fi-combat-hud .fi-row-potion { font-size: 11px; }
         #fi-combat-hud .fi-row-book { font-size: 11px; }
+        #fi-combat-hud .fi-row-rare { font-size: 11px; }
         #fi-combat-hud .fi-reset,
         #fi-combat-hud .fi-hide { font-size: 10px; padding: 0 5px; }
       }
@@ -2245,6 +2610,8 @@
     deathAlert: true,
     bookAlert: true, // v5.4.0：技能书掉落时的浮层/面板/顶栏/画中画/标题提示
     bookSound: false, // v5.4.0：技能书提示音（默认关闭，可在 ⚙ 里打开）
+    rareAlert: true, // v5.5.0：T8 超稀有掉落提示
+    rareSound: false, // v5.5.0：超稀有提示音（默认关闭）
     hitRate: true,
     skillXph: true,
   };
@@ -2264,13 +2631,14 @@
     { key: "hits", label: "命中率", desc: "按怪实战命中率（面板内）" },
     { key: "skills", label: "技能经验", desc: "各战斗技能经验/时与升级预计" },
     { key: "books", label: "技能书", desc: "本场技能书掉落数量、最近一本与学习状态" },
+    { key: "rares", label: "T8 超稀有", desc: "本场 T8 超稀有材料掉落数量与最近一件" },
     { key: "last", label: "上一场摘要", desc: "战斗结束后显示上一场统计" },
   ];
   const LAYOUT_PRESETS = {
     minimal: { label: "极简", groups: ["damage"] },
-    standard: { label: "标准", groups: ["overview", "damage", "economy", "potions", "books"] },
+    standard: { label: "标准", groups: ["overview", "damage", "economy", "potions", "books", "rares"] },
     full: { label: "完整", groups: HUD_GROUPS.map((g) => g.key) },
-    profit: { label: "收益", groups: ["economy", "potions", "skills", "books"] },
+    profit: { label: "收益", groups: ["economy", "potions", "skills", "books", "rares"] },
     custom: { label: "自定义", groups: null },
   };
   const LAYOUT_PRESET_ORDER = ["minimal", "standard", "full", "profit"];
@@ -2313,6 +2681,8 @@
     { key: "deathAlert", label: "死亡告警", desc: "死亡时面板闪烁红色横幅，并在浏览器标题上提示" },
     { key: "bookAlert", label: "技能书提示", desc: "掉落技能书时弹出金色浮层，并同步到面板/顶栏/画中画/标题" },
     { key: "bookSound", label: "技能书提示音", desc: "掉落技能书时播放一声短提示音" },
+    { key: "rareAlert", label: "T8 超稀有提示", desc: "掉落 T8 超稀有材料时弹出紫色浮层，并同步到面板/顶栏/画中画/标题" },
+    { key: "rareSound", label: "T8 超稀有提示音", desc: "掉落 T8 超稀有材料时播放一声短提示音" },
   ];
   let panelEl = null;
   let panelLastHtml = null;
@@ -2332,6 +2702,7 @@
   let titleAliveSince = 0;
   let titleAlertText = ""; // 当前写入的告警标题，恢复时只改回自己写过的那个
   const TITLE_ALERT = "☠ FishIdle 死亡告警"; // 与 FishIdle HUD 使用同一标题，避免两个脚本互相覆盖
+  const TITLE_RARE = "✦ FishIdle T8 超稀有";
 
   function getPiniaStore(id) {
     const app = document.querySelector("#app")?.__vue_app__;
@@ -2460,7 +2831,7 @@
     if (!m || !m.items || !m.items.length) return "";
     const parts = m.items.slice(0, 3).map((i) => {
       const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
-      return `${who}${shortBookName(i.name)} ×${i.qty}`;
+      return `${who}${shortBookName(bookDisplayName(i.itemId, i.name))} ×${i.qty}`;
     });
     let text = `📖 出技能书：${parts.join("、")}${m.items.length > 3 ? ` 等${m.items.length}种` : ""}`;
     if (text.length > max) text = text.slice(0, max - 1) + "…";
@@ -2468,9 +2839,12 @@
   }
   function bookMetaText(item) {
     const bits = [];
+    const display = bookDisplayName(item.itemId, item.name);
     if (item.spellId != null) {
       const spell = getGameStore()?.spellById?.(item.spellId);
       if (spell?.name) bits.push(`技能：${spell.name}`);
+    } else if (isBookName(display)) {
+      bits.push(`技能：${shortBookName(display)}`);
     }
     if (item.self !== false) {
       if (item.known === true) bits.push(item.level != null ? `Lv.${item.level}` : "已学");
@@ -2491,15 +2865,89 @@
     const list = Object.values(s.sessionByItem).sort((a, b) => b.qty - a.qty);
     list.slice(0, 6).forEach((it) => {
       let value = `×${it.qty}`;
-      const selfQty = it.selfQty || 0;
       const teamQty = it.teamQty || 0;
       if (teamQty > 0) {
-        value += selfQty > 0 ? ` · 自己 ${selfQty} / 队友 ${teamQty}` : ` · 队友 ${teamQty}`;
+        const detail = ownerBreakdown(it);
+        if (detail) value += ` · ${detail}`;
       } else {
         const learn = spellLearnInfo(it.spellId);
         if (learn) value += learn.known ? (learn.level != null ? ` · Lv.${learn.level}` : " · 已学") : " · 未学";
       }
-      rows.push({ label: shortBookName(it.name), value });
+      rows.push({ label: shortBookName(bookDisplayName(it.itemId, it.name)), value });
+    });
+    if (list.length > 6) rows.push({ label: `…另有 ${list.length - 6} 种`, value: "" });
+    const last = s.recent[0];
+    if (last) {
+      const who = last.self === false ? `${last.ownerName || "队友"} · ` : "";
+      const lastName = shortBookName(bookDisplayName(last.itemId, last.name));
+      rows.push({
+        label: "最近",
+        value: `${who}${lastName} ×${last.qty} · ${fmtSpan(Math.max(1, (now - last.at) / 1000))}前`,
+      });
+    }
+    return { title: "技能书", rows };
+  }
+  function recentRareItems(now) {
+    const map = new Map();
+    for (const d of state.rares.recent) {
+      if (now - d.at > BOOK_ALERT_MS) continue;
+      const key = `${d.itemId}|${d.ownerId || ""}`;
+      const cur = map.get(key);
+      if (cur) {
+        cur.qty += d.qty;
+        if (d.at > cur.at) {
+          cur.at = d.at;
+          cur.name = d.name;
+          cur.tier = d.tier;
+          cur.ownerName = d.ownerName;
+          cur.self = d.self;
+        }
+      } else {
+        map.set(key, { ...d });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.at - a.at);
+  }
+  function rareAlertModel(now) {
+    if (!HUD_MODULES.rareAlert) return null;
+    const items = recentRareItems(now).map((d) => ({
+      ...d,
+      name: itemDisplayName(d.itemId, d.name),
+      tier: Number(d.tier) || 8,
+    }));
+    return items.length ? { items } : null;
+  }
+  function rareAlertText(m, max = 52) {
+    if (!m || !m.items || !m.items.length) return "";
+    const parts = m.items.slice(0, 3).map((i) => {
+      const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
+      return `${who}${itemDisplayName(i.itemId, i.name)} ×${i.qty}`;
+    });
+    let text = `✦ T8 超稀有：${parts.join("、")}${m.items.length > 3 ? ` 等${m.items.length}种` : ""}`;
+    if (text.length > max) text = text.slice(0, max - 1) + "…";
+    return text;
+  }
+  function rareMetaText(item) {
+    return `T${Number(item.tier) || 8} · 超稀有${item.self === false ? " · 队友掉落" : ""}`;
+  }
+  function raresSection(now) {
+    if (!hudLayout.groups.rares) return null;
+    const s = state.rares;
+    if (!s.sessionTotal) return null;
+    const teamTotal = s.sessionTeam || 0;
+    const summary = teamTotal > 0
+      ? `${s.sessionTotal} 个 · 自己 ${s.sessionSelf} / 队友 ${teamTotal}`
+      : `${s.sessionTotal} 个`;
+    const rows = [{ label: "本场掉落", value: summary, accent: true, accentColor: "#c084fc" }];
+    const list = Object.values(s.sessionByItem).sort((a, b) => b.qty - a.qty);
+    list.slice(0, 6).forEach((it) => {
+      let value = `×${it.qty}`;
+      const teamQty = it.teamQty || 0;
+      if (teamQty > 0) {
+        const detail = ownerBreakdown(it);
+        if (detail) value += ` · ${detail}`;
+      }
+      rows.push({ label: itemDisplayName(it.itemId, it.name), value });
     });
     if (list.length > 6) rows.push({ label: `…另有 ${list.length - 6} 种`, value: "" });
     const last = s.recent[0];
@@ -2507,10 +2955,10 @@
       const who = last.self === false ? `${last.ownerName || "队友"} · ` : "";
       rows.push({
         label: "最近",
-        value: `${who}${shortBookName(last.name)} ×${last.qty} · ${fmtSpan(Math.max(1, (now - last.at) / 1000))}前`,
+        value: `${who}${itemDisplayName(last.itemId, last.name)} ×${last.qty} · ${fmtSpan(Math.max(1, (now - last.at) / 1000))}前`,
       });
     }
-    return { title: "技能书", rows };
+    return { title: "T8 超稀有", rows };
   }
   let bookAudioCtx = null;
   let lastBookChimeAt = 0;
@@ -2548,6 +2996,33 @@
       });
     } catch (_) {}
   }
+  let lastRareChimeAt = 0;
+  function playRareChime() {
+    if (!HUD_MODULES.rareSound) return;
+    const now = Date.now();
+    if (now - lastRareChimeAt < 400) return;
+    lastRareChimeAt = now;
+    try {
+      primeBookAudio();
+      const ctx = bookAudioCtx;
+      if (!ctx) return;
+      const start = ctx.currentTime;
+      [1046.5, 1568].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "triangle";
+        osc.frequency.value = freq;
+        const t = start + i * 0.14;
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.exponentialRampToValueAtTime(0.09, t + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.22);
+      });
+    } catch (_) {}
+  }
   function injectBookStyle() {
     if (document.getElementById("fi-book-toast-style")) return;
     const css = document.createElement("style");
@@ -2576,6 +3051,12 @@
         letter-spacing: .02em;
         color: #fbbf24;
         margin-bottom: 2px;
+      }
+      #fi-book-toast .fi-rare-title { color: #c084fc; }
+      #fi-book-toast .fi-book-title:not(:first-child) {
+        margin-top: 6px;
+        padding-top: 5px;
+        border-top: 1px solid rgba(192, 132, 252, .25);
       }
       #fi-book-toast .fi-book-item {
         font-weight: 700;
@@ -2614,25 +3095,43 @@
     document.getElementById("fi-book-toast")?.remove();
   }
   function paintBookToast() {
-    const m = bookAlertModel(Date.now());
-    if (!m) {
+    const now = Date.now();
+    const bookM = bookAlertModel(now);
+    const rareM = rareAlertModel(now);
+    if (!bookM && !rareM) {
       removeBookToast();
       return;
     }
     if (!document.body) return;
     const el = ensureBookToast();
-    const sig = m.items
-      .map((i) => `${i.itemId}:${i.ownerId}:${i.qty}:${i.known}:${i.level}:${i.stock}`)
-      .join("|");
+    const sig = [
+      ...(bookM ? bookM.items.map((i) => `b:${i.itemId}:${i.ownerId}:${i.qty}:${i.known}:${i.level}:${i.stock}`) : []),
+      ...(rareM ? rareM.items.map((i) => `r:${i.itemId}:${i.ownerId}:${i.qty}:${i.tier}`) : []),
+    ].join("|");
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
-    const items = m.items.slice(0, 3).map((i) => {
-      const meta = bookMetaText(i);
-      const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
-      return `<div class="fi-book-item">${escHtml(who + i.name)} ×${i.qty}</div>${meta ? `<div class="fi-book-meta">${escHtml(meta)}</div>` : ""}`;
-    });
-    const more = m.items.length > 3 ? `<div class="fi-book-meta">…等 ${m.items.length} 种</div>` : "";
-    el.innerHTML = `<div class="fi-book-title">📖 出技能书</div>${items.join("")}${more}`;
+    let html = "";
+    if (rareM) {
+      const items = rareM.items.slice(0, 3).map((i) => {
+        const meta = rareMetaText(i);
+        const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
+        const name = itemDisplayName(i.itemId, i.name);
+        return `<div class="fi-book-item">${escHtml(who + name)} ×${i.qty}</div>${meta ? `<div class="fi-book-meta">${escHtml(meta)}</div>` : ""}`;
+      });
+      const more = rareM.items.length > 3 ? `<div class="fi-book-meta">…等 ${rareM.items.length} 种</div>` : "";
+      html += `<div class="fi-book-title fi-rare-title">✦ T8 超稀有</div>${items.join("")}${more}`;
+    }
+    if (bookM) {
+      const items = bookM.items.slice(0, 3).map((i) => {
+        const meta = bookMetaText(i);
+        const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
+        const name = bookDisplayName(i.itemId, i.name);
+        return `<div class="fi-book-item">${escHtml(who + name)} ×${i.qty}</div>${meta ? `<div class="fi-book-meta">${escHtml(meta)}</div>` : ""}`;
+      });
+      const more = bookM.items.length > 3 ? `<div class="fi-book-meta">…等 ${bookM.items.length} 种</div>` : "";
+      html += `<div class="fi-book-title">📖 出技能书</div>${items.join("")}${more}`;
+    }
+    el.innerHTML = html;
   }
   function parseStartedMs(snap) {
     const t = snap?.startedAt;
@@ -2683,10 +3182,11 @@
   function alertText(a) {
     return a?.reviveIn != null ? `☠ 已死亡（${fmtSpan(a.reviveIn)} 后复活）` : "☠ 已死亡";
   }
-  function applyPanelTitle(alert, bookAlert, now) {
+  function applyPanelTitle(alert, bookAlert, rareAlert, now) {
     if (!HUD_MODULES.deathAlert) alert = null;
     if (!HUD_MODULES.bookAlert) bookAlert = null;
-    const wanted = alert ? TITLE_ALERT : bookAlert ? BOOK_TITLE : "";
+    if (!HUD_MODULES.rareAlert) rareAlert = null;
+    const wanted = alert ? TITLE_ALERT : rareAlert ? TITLE_RARE : bookAlert ? BOOK_TITLE : "";
     if (!wanted) {
       if (titleAlertOn) {
         if (!titleAliveSince) titleAliveSince = now;
@@ -2708,16 +3208,34 @@
     titleAliveSince = 0;
     if (document.title !== wanted) document.title = wanted;
   }
+  function selfDisplayName() {
+    const selfId = String(characterId() || "");
+    const fighter = state.combat.fighters[selfId];
+    if (fighter?.name) return String(fighter.name);
+    const g = getGameStore();
+    const candidates = [
+      g?.combatState?.player?.name,
+      g?.party?.combatState?.player?.name,
+      g?.activeCharacter?.name,
+      g?.character?.name,
+    ];
+    for (const name of candidates) {
+      if (name) return String(name);
+    }
+    return "";
+  }
   function damageTableSection(rate) {
     const selfId = String(characterId() || "");
+    const selfName = selfDisplayName();
     const tableRows = fighterList().map((f) => {
       const isSelf = String(f.id) === selfId;
       const type = f.type ? COMBAT_TYPE_CN[f.type] || f.type : "";
+      const shownName = isSelf ? f.name || selfName || "自己" : f.name || `#${f.id}`;
       return {
         id: String(f.id),
         self: isSelf,
-        name: isSelf ? "自己" : f.name || `#${f.id}`,
-        title: [f.name || (isSelf ? "自己" : `#${f.id}`), type].filter(Boolean).join(" · "),
+        name: shownName,
+        title: [shownName, type].filter(Boolean).join(" · "),
         total: fmtGold(dealtOf(f)),
         dps: fmtRate(rate(dealtOf(f))),
         taken: fmtRate(rate(takenOf(f))),
@@ -2746,6 +3264,7 @@
     const snap = gameCombatSnapshot();
     const alert = panelDeathAlert(now, snap);
     const bookAlert = bookAlertModel(now); // v5.4.0：最近 12 秒的技能书掉落横幅
+    const rareAlert = rareAlertModel(now); // v5.5.0：最近 12 秒的 T8 超稀有横幅
     const status = panelStatusText(now, snap);
     const sections = [];
     const G = hudLayout.groups;
@@ -2783,9 +3302,13 @@
           const books = booksSection(now);
           if (books) sections.push(books);
         }
-        return { status, sections, alert, bookAlert, empty: null };
+        if (G.rares) {
+          const rares = raresSection(now);
+          if (rares) sections.push(rares);
+        }
+        return { status, sections, alert, bookAlert, rareAlert, empty: null };
       }
-      return { status, sections, alert, bookAlert, empty: idleHudText() };
+      return { status, sections, alert, bookAlert, rareAlert, empty: idleHudText() };
     }
     if (G.overview) {
       const fightRows = [];
@@ -2828,11 +3351,10 @@
       const slots = state.potions.slots.filter((s) => s && s.itemId && s.unlocked && s.qty > 0);
       if (slots.length) {
         const rows = slots.map((s) => {
-          const w = state.potions.watch[s.slotNumber];
           const eta = potionEta(s);
           return {
             label: shortPotionName(s.name),
-            value: `×${s.qty}` + (w && w.used > 0 ? ` · 剩 ${fmtEta(eta)}` : ""),
+            value: `×${s.qty}` + (eta > 0 ? ` · 剩 ${fmtSpan(eta)}` : ""),
           };
         });
         sections.push({ title: "药剂", rows });
@@ -2874,7 +3396,11 @@
       const books = booksSection(now);
       if (books) sections.push(books);
     }
-    return { status, sections, alert, bookAlert, empty: sections.length ? null : "未选择显示内容（点击 ⚙ 设置）" };
+    if (G.rares) {
+      const rares = raresSection(now);
+      if (rares) sections.push(rares);
+    }
+    return { status, sections, alert, bookAlert, rareAlert, empty: sections.length ? null : "未选择显示内容（点击 ⚙ 设置）" };
   }
   function injectPanelStyle() {
     if (document.getElementById("fi-combat-panel-style")) return;
@@ -3021,6 +3547,11 @@
       #fi-combat-panel .fi-p-alert--book {
         background: #92400e;
         color: #fef3c7;
+        animation: none;
+      }
+      #fi-combat-panel .fi-p-alert--rare {
+        background: #5b21b6;
+        color: #ede9fe;
         animation: none;
       }
       #fi-combat-panel .fi-p-options {
@@ -3302,6 +3833,7 @@
     const LH = 20;
     const lines = [{ text: "⚔ 战斗统计" + (m.status ? `  ${m.status}` : ""), font: "600 13px system-ui", color: "#dfe6f0" }];
     if (m.alert) lines.push({ banner: alertText(m.alert) });
+    if (m.rareAlert) lines.push({ banner: rareAlertText(m.rareAlert, 28), rare: true });
     if (m.bookAlert) lines.push({ banner: bookAlertText(m.bookAlert, 28), book: true });
     if (m.empty) lines.push({ text: m.empty, font: "12px system-ui", color: "rgba(223,230,240,.5)" });
     for (const s of m.sections) {
@@ -3374,7 +3906,7 @@
         continue;
       }
       if (l.banner) {
-        c.fillStyle = l.book ? "#92400e" : "#b91c1c";
+        c.fillStyle = l.rare ? "#6d28d9" : l.book ? "#92400e" : "#b91c1c";
         c.fillRect(PAD - 4, y, W - (PAD - 4) * 2, LH);
         c.fillStyle = "#fff";
         c.font = "700 12px system-ui";
@@ -3419,7 +3951,10 @@
     const bookBanner = m.bookAlert
       ? `<div class="fi-p-alert fi-p-alert--book">${escHtml(bookAlertText(m.bookAlert))}</div>`
       : "";
-    const html = banner + bookBanner + (m.empty
+    const rareBanner = m.rareAlert
+      ? `<div class="fi-p-alert fi-p-alert--rare">${escHtml(rareAlertText(m.rareAlert))}</div>`
+      : "";
+    const html = banner + rareBanner + bookBanner + (m.empty
       ? `<div class="fi-p-empty">${escHtml(m.empty)}</div>`
       : m.sections.map(panelSection).join(""));
     const body = el.querySelector(".fi-p-body");
@@ -3442,7 +3977,7 @@
         getPiniaStore("combatVfx")?.prune?.();
       } catch (_) {}
     }
-    if (!HUD_MODULES.panel && !HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert) {
+    if (!HUD_MODULES.panel && !HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert) {
       if (panelEl) removePanel();
       return;
     }
@@ -3453,7 +3988,7 @@
       return;
     }
     const m = buildPanelModel();
-    applyPanelTitle(m.alert, m.bookAlert, Date.now());
+    applyPanelTitle(m.alert, m.bookAlert, m.rareAlert, Date.now());
     if (!HUD_MODULES.panel) {
       if (panelEl) removePanel();
       return;
@@ -3516,7 +4051,7 @@
     syncModuleCheckboxes();
   }
   function refreshPanelNow() {
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
   }
   function setLayoutPreset(name) {
     if (!LAYOUT_PRESETS[name]) return;
@@ -3611,8 +4146,10 @@
     if (!HUD_MODULES.panel) removePanel();
     if (!HUD_MODULES.hitRate) document.getElementById("fi-hit-rate")?.remove();
     if (!HUD_MODULES.skillXph) document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
-    if (!HUD_MODULES.bookAlert) removeBookToast();
-    if (!HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert) applyPanelTitle(null, null, Date.now());
+    if (!HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert) removeBookToast();
+    if (!HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert) {
+      applyPanelTitle(null, null, null, Date.now());
+    }
     if (HUD_MODULES.legacyBar) {
       const hud = document.getElementById("fi-combat-hud");
       if (hud) hud.style.display = "";
@@ -3623,13 +4160,13 @@
       hideLegacyHud();
     }
     syncModuleCheckboxes();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
-    if (HUD_MODULES.bookAlert) paintBookToast(); // 重新打开提示时立即恢复浮层，不等 700ms 轮询
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+    if (HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) paintBookToast(); // 重新打开提示时立即恢复浮层，不等 700ms 轮询
   }
   function setPanelModule(key, on) {
     if (!(key in HUD_MODULES)) return;
     HUD_MODULES[key] = !!on;
-    if (key === "bookSound" && on) primeBookAudio();
+    if ((key === "bookSound" || key === "rareSound") && on) primeBookAudio();
     persistHudModules();
     applyPanelModules();
     renderLayoutConfigs();
