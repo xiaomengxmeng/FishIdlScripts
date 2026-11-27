@@ -5,6 +5,8 @@
 // @description  同时计算“升级所需次数/时间”与“当前材料耗尽所需总时间”。
 // @author       you
 // @match        https://fishidle.com/*
+// @match        https://game.fishidle.com/*
+// @match        https://*.fishidle.com/*
 // @run-at       document-idle
 // @grant        none
 // ==/UserScript==

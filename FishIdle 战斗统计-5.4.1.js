@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 战斗统计
 // @namespace    fishidle-market-tracker
-// @version      5.1.0
-// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：自动适配近战/远程/魔法等各职业的战斗事件、技能经验、命中判定与药剂消耗；秒伤/承伤/回复/总伤害/经验/分均金币/按怪实战命中率/组队分块；v5.1.0 秒伤改用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS），支持显示组合预设（极简/标准/完整/收益/自定义）、顶部紧凑战斗条开关、伤害含溢出选项；HUD 面板可拖动/收起、置顶小窗、死亡告警、保持活跃；适配 messagepack 二进制协议并提示登录/连接异常
+// @version      5.4.1
+// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币/按怪命中率/组队分块；技能书掉落提示（自己与队友，浮层/面板/顶栏/画中画/标题/可选提示音）；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
 // @match        https://fishidle.com/*
 // @match        https://*.fishidle.com/*
 // @run-at       document-start
@@ -34,12 +34,34 @@
 //       并新增“伤害含溢出”开关可切回原始口径；
 //    ③ 按 tick seq 去重、摄入 CombatPersonalProgress.events、修正怪物 spell/damage 被误记为自身输出的问题；
 //    ④ 显示内容支持“极简/标准/完整/收益/自定义”预设与 8 个分区单独勾选；
-//    ⑤ 顶部紧凑战斗条新增面板按钮 ▤、油猴菜单开关与设置页开关，不必再找设置入口。
+//    ⑤ 顶部紧凑战斗条与悬浮面板各自独立开关，面板/顶栏都能单独显示。
+// 10) v5.2.0 控制 UI 精简：
+//     ① 每个 UI 一个独立开关，不做“界面模式”这种组合状态；面板 ✕ 只隐藏面板，顶栏“隐藏”只隐藏顶栏；
+//     ② 油猴菜单新增“一键显示全部 UI / 一键隐藏全部 UI / 仅显示悬浮面板 / 仅显示顶部紧凑战斗条”
+//        以及每个 UI 的单独开关，隐藏后随时一键恢复；
+//     ③ 去掉面板上的 ▤/▦ 与设置浮层、去掉屏幕上的“战斗”恢复按钮，面板标题栏只保留 📌 ⚡ — ✕；
+//     ④ 悬浮面板的显示内容组合移到游戏设置页，面板本身保持干净；手机窄屏下顶栏自动换行。
+// 11) v5.3.0 入口归位：
+//     ① 油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”，不再有隐藏/一键/模式/组合等菜单项；
+//     ② 隐藏分别由面板 ✕、顶部条“隐藏”完成；菜单只负责把对应 UI 再显示出来；
+//     ③ 内容组合、命中率/技能经验贴片、死亡告警、伤害含溢出、重置统计全部收进悬浮面板的 ⚙ 选项；
+//     ④ 删除游戏设置页的“战斗统计”标签，避免同一设置在两个地方；
+//     ⑤ 聊天复读始终默认显示，不再有开关。
+// 12) v5.3.1 布局微调：伤害与队伍改为同一张对照表（玩家 × 总伤/秒伤/承伤/回复/死亡），
+//     自己的行高亮并排在最上面，队友行依次对应；置顶小窗同样按列对齐。
+// 13) v5.3.2 画中画尺寸稳定：PiP 画布高度只在本次会话内向上增长、绝不回缩，
+//     取消/结束战斗后内容变短也不会让画中画窗口突然放大；关闭重开重新适配。
+// 14) v5.4.0 技能书提示：从 CombatPersonalProgress.events 的 loot 事件识别技能书（spellDefs 的
+//     skillBookItemId 反查，900000–909999 兜底），掉书时显示金色浮层，并同步到悬浮面板、顶部紧凑条、
+//     画中画、浏览器标题与可选提示音；面板新增“技能书”分区，记录本场数量/最近一本/学习状态；
+//     开关放在 ⚙ 里（技能书提示、技能书提示音、技能书分区），本场计数在开战/重置时清零。
+// 15) v5.4.1 队友技能书提示：自己的和队友的战利品都识别，浮层/顶栏/画中画按掉落者显示；
+//     面板本场统计区分“自己 / 队友”数量，队友掉落不显示自己的背包与已学状态（客户端拿不到队友数据）；
+//     同时扫描 PartyCombatState 里的 loot 事件。
 (function () {
   "use strict";
   const RS = "\x1e";
   const POS_KEY = "fi-combat-hud-pos";
-  const HIDE_KEY = "fi-combat-hud-hidden";
   const win = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const NativeWS = win.WebSocket;
   const wrapped = typeof WeakSet === "function" ? new WeakSet() : null;
@@ -57,6 +79,9 @@
     Object.entries(COMBAT_TYPE_CN).map(([k, v]) => [v, k])
   );
   const SLOT_CHAR = "\uFFFC";
+  // v5.4.0：技能书掉落提示的持续时间（浮层/面板横幅/标题共用）
+  const BOOK_ALERT_MS = 12000;
+  const BOOK_TITLE = "📖 FishIdle 技能书";
   // ============ v5.0.0 保持活跃（参考 FishIdle HUD 1.0.0） ============
   // 游戏在页面 hidden 时会暂停结算；这里把 visibilitychange 事件里的 document.hidden /
   // visibilityState 伪装成可见，让后台战斗继续跑。必须在 document-start 就安装拦截器。
@@ -496,7 +521,6 @@
   const state = {
     ws: null,
     hudPos: loadHudPos(),
-    hudHidden: loadHudHidden(),
     combat: emptyCombat(false),
     chat: { world: [], trade: [], guild: [], party: [], whisper: [] },
     lastRepeatAt: 0,
@@ -507,37 +531,27 @@
     authFailAt: 0, // v4.4.0 最近一次 negotiate 被拒（401/403）的时间
     authStatus: 0, // v4.4.0 被拒的状态码
     authWarned: false,
+    // v5.4.0：技能书掉落记录（不持久化；刷新后本场统计重新开始，与战斗统计一致）
+    books: {
+      sessionTotal: 0,
+      sessionSelf: 0,
+      sessionTeam: 0,
+      sessionByItem: {}, // itemId -> { itemId, name, qty, selfQty, teamQty, spellId, tier }
+      recent: [], // [{ at, itemId, qty, name, spellId, tier, ownerId, ownerName, self }]
+      seen: new Map(), // 去重：key -> 时间戳
+    },
   };
   let DEBUG = false; // v4.3.0 调试模式：油猴菜单切换，控制台输出收到的消息
   try {
     DEBUG = localStorage.getItem("fi-combat-debug") === "1";
   } catch (_) {}
-  // 注册油猴菜单命令
-  if (typeof GM_registerMenuCommand === "function") {
-    GM_registerMenuCommand("显示/隐藏战斗统计浮窗", () => {
-      saveHudHidden(!state.hudHidden);
-      applyHudHidden();
-    });
-    GM_registerMenuCommand("调试模式（控制台日志）", () => {
-      DEBUG = !DEBUG;
-      try {
-        localStorage.setItem("fi-combat-debug", DEBUG ? "1" : "0");
-      } catch (_) {}
-      console.log("[FishIdle战斗] 调试模式：" + (DEBUG ? "开" : "关"));
-    });
-    // v5.0.0：保持活跃（后台继续结算）
-    GM_registerMenuCommand("保持活跃：开/关（后台继续战斗）", () => {
-      setKeepAlive(!keepAlive.on);
-      console.log("[FishIdle战斗] 保持活跃：" + (keepAlive.on ? "开" : "关"));
-    });
-  }
   try {
     hookWebSocket();
   } catch (err) {
     console.error("[FishIdle战斗] WebSocket 挂钩失败", err);
   }
   watchNegotiate(); // v4.4.0：监听 negotiate 返回码，401/403 时给出明确提示
-  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.1.0 · messagepack 协议 · HUD 面板）", location.href);
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.4.1 · messagepack 协议 · HUD 面板 · 技能书提示）", location.href);
   function emptyCombat(active) {
     return {
       active,
@@ -616,34 +630,6 @@
     try {
       localStorage.setItem(POS_KEY, JSON.stringify(state.hudPos));
     } catch (_) {}
-  }
-  function loadHudHidden() {
-    try {
-      return localStorage.getItem(HIDE_KEY) === "1";
-    } catch (_) {
-      return false;
-    }
-  }
-  function saveHudHidden(v) {
-    state.hudHidden = !!v;
-    try {
-      localStorage.setItem(HIDE_KEY, state.hudHidden ? "1" : "0");
-    } catch (_) {}
-  }
-  function applyHudHidden(hud) {
-    applyPanelHidden(); // v5.0.0：HUD 面板与旧版战斗条共用同一份显隐状态
-    hud = hud || document.getElementById("fi-combat-hud");
-    if (!hud) return;
-    const hidden = !!state.hudHidden;
-    const blocks = hud.querySelector(".fi-blocks");
-    const restore = hud.querySelector(".fi-restore");
-    if (blocks) blocks.style.display = hidden ? "none" : "";
-    if (restore) restore.style.display = hidden ? "" : "none";
-    hud.style.pointerEvents = hidden ? "none" : "";
-    if (restore) restore.style.pointerEvents = "auto";
-    hud.style.background = hidden ? "none" : "";
-    hud.style.border = hidden ? "none" : "";
-    hud.style.padding = hidden ? "0" : "";
   }
   // ---- v4.4.0 连接/登录诊断：negotiate 被拒时给出明确原因 ----
   function noteAuthProblem(status) {
@@ -724,7 +710,6 @@
     wrap.querySelectorAll(".fi-block").forEach((node) => node.remove());
     if (idle.parentNode !== wrap) wrap.appendChild(idle);
     if (idle.textContent !== text) idle.textContent = text;
-    applyHudHidden(hud);
   }
   // ---- v4.3.0 经验读取增强 ----
   function xpTotalOf(row) {
@@ -826,9 +811,11 @@
     if (msg.target === "CombatPersonalProgress") {
       // v5.1.0：服务端会把一部分伤害事件放在 CombatPersonalProgress.events 里，
       // 旧版只读了技能经验，导致总伤害/秒伤偏低；这里和游戏本体一样一并摄入。
-      if (state.combat.active && arg && !Array.isArray(arg)) {
+      if (arg && !Array.isArray(arg)) {
         const events = Array.isArray(arg.events) ? arg.events : Array.isArray(arg.Events) ? arg.Events : [];
-        events.forEach(ingestEvent);
+        // v5.4.0：即使战斗已结束，最后一帧的 loot 事件也要处理（技能书提示）
+        events.forEach(ingestLootEvent);
+        if (state.combat.active) events.forEach(ingestEvent);
       }
       const skills = Array.isArray(arg) ? arg : skillRowsFrom(arg);
       if (skills) processCombatSkills(skills);
@@ -859,6 +846,8 @@
       return;
     }
     if (msg.target === "PartyCombatState") {
+      // v5.4.1：组队战斗状态里也可能带队友的 loot 事件
+      eventList(arg).forEach(ingestLootEvent);
       if (arg && (arg.players || arg.Players)?.length) {
         if (!state.combat.active) startCombatMeter();
         syncPlayersFromArg(arg);
@@ -990,6 +979,7 @@
     state.combat.startGold = state.lastGold || 0;
     state.combat.currentGold = state.lastGold || 0;
     state.potions.watch = {};
+    resetBookSession(); // v5.4.0：新一场技能书计数从 0 开始
     ensureFighter(characterId(), "");
     fetchPotionSlots(true);
     renderCombatHud();
@@ -1011,7 +1001,7 @@
     if (hud) paintIdleHud(hud);
     document.getElementById("fi-hit-rate")?.remove();
     document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
   }
   function resetCombatMeter(e) {
     e?.preventDefault();
@@ -1025,6 +1015,7 @@
     state.combat.startGold = state.lastGold || 0;
     state.combat.currentGold = state.lastGold || 0;
     state.combat.gold = 0;
+    resetBookSession(); // v5.4.0：重置统计同时清空本场技能书计数
     prevOrder.forEach((id) => ensureFighter(id, prevFighters[id]?.name, prevFighters[id]?.type));
     Object.values(state.potions.watch).forEach((w) => {
       w.used = 0;
@@ -1032,7 +1023,7 @@
       w.calcAt = 0;
     });
     renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel(); // v5.0.0：重置后 HUD 立即刷新
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel(); // v5.0.0：重置后 HUD 立即刷新
   }
   function characterId() {
     const url = state.ws?.url || "";
@@ -1444,6 +1435,173 @@
       }
     }
   }
+  // ---- v5.4.0 技能书掉落识别 ----
+  const BOOK_NAME_RE = /^(技能书|技能書|skill\s*book|spell\s*book)\s*[:：]/i;
+  function isBookName(name) {
+    return BOOK_NAME_RE.test(String(name || "").trim());
+  }
+  function shortBookName(name) {
+    const text = String(name || "").trim();
+    return text.replace(BOOK_NAME_RE, "").trim() || text || "技能书";
+  }
+  function skillBookDefs() {
+    const g = getGameStore();
+    const map = new Map();
+    for (const key of ["spellDefs", "spells"]) {
+      const list = g?.[key];
+      if (!Array.isArray(list)) continue;
+      for (const spell of list) {
+        if (!spell || typeof spell !== "object") continue;
+        const bookId = Number(pick(spell, "skillBookItemId", "SkillBookItemId") ?? 0);
+        const spellId = Number(pick(spell, "id", "Id") ?? 0);
+        if (bookId > 0 && spellId > 0 && !map.has(bookId)) map.set(bookId, spell);
+      }
+    }
+    return map;
+  }
+  function skillBookOfItem(itemId, name) {
+    if (!Number.isFinite(itemId) || itemId <= 0) return null;
+    const spell = skillBookDefs().get(itemId) || null;
+    const named = isBookName(name);
+    // 兜底范围：线上目录当前所有技能书都是 900001–900108，且该区间没有其他物品。
+    if (!spell && !named && !(itemId >= 900000 && itemId < 910000)) return null;
+    return {
+      itemId,
+      spell,
+      name: named
+        ? String(name).trim()
+        : spell?.name
+          ? `技能书：${spell.name}`
+          : `技能书 #${itemId}`,
+      tier: spell?.tier ?? null,
+      spellId: spell?.id ?? null,
+    };
+  }
+  function spellLearnInfo(spellId) {
+    if (spellId == null) return null;
+    const g = getGameStore();
+    const owned = Array.isArray(g?.spells) ? g.spells : [];
+    const hit = owned.find((s) => Number(pick(s, "id", "Id")) === Number(spellId));
+    return hit ? { known: true, level: hit.level ?? null } : { known: false, level: null };
+  }
+  function inventoryBookCount(itemId) {
+    const inv = getGameStore()?.inventory;
+    if (!Array.isArray(inv)) return null;
+    let n = 0;
+    inv.forEach((it) => {
+      if (Number(pick(it, "itemId", "ItemId")) === Number(itemId)) {
+        n += Number(pick(it, "quantity", "Quantity") ?? 0) || 0;
+      }
+    });
+    return n;
+  }
+  function lootOwner(entry) {
+    const self = String(characterId() || "");
+    const target = pick(entry, "target", "Target");
+    const targetPlayer = target && kindOf(target) === "player";
+    const rawId = targetPlayer
+      ? actorId(target)
+      : pick(entry, "characterId", "CharacterId", "playerId", "PlayerId", "ownerId", "OwnerId");
+    const id = rawId == null || rawId === "" || rawId === 0 ? self : String(rawId);
+    const selfOwned = !self || !id || id === self;
+    const rawName = targetPlayer
+      ? actorName(target)
+      : pick(entry, "characterName", "CharacterName", "playerName", "PlayerName", "ownerName", "OwnerName");
+    return {
+      id,
+      self: selfOwned,
+      name: selfOwned ? "" : String(rawName || `队友#${id}`),
+    };
+  }
+  function claimLootDrop(entry, idx, itemId, qty, owner) {
+    const now = Date.now();
+    const seen = state.books.seen;
+    const stamp = pick(
+      entry,
+      "id", "Id", "lootId", "LootId", "eventId", "EventId",
+      "seq", "Seq", "timestamp", "Timestamp"
+    );
+    const key = `${stamp ?? ""}|${owner?.id || ""}|${idx}|${itemId}|${qty}`;
+    const prev = seen.get(key);
+    if (prev && now - prev < 2000) return false;
+    seen.set(key, now);
+    if (seen.size > 200) {
+      for (const [k, at] of seen) if (now - at > 10000) seen.delete(k);
+    }
+    return true;
+  }
+  function ingestLootEvent(entry) {
+    if (!entry || typeof entry !== "object") return;
+    const type = String(pick(entry, "type", "Type") || "").toLowerCase();
+    if (type !== "loot") return;
+    // v5.4.1：自己的和队友的战利品都提示；target 缺失时按自己处理
+    const owner = lootOwner(entry);
+    const rawItems = pick(entry, "items", "Items");
+    const single = pick(entry, "item", "Item");
+    const items = Array.isArray(rawItems) ? rawItems : single ? [single] : [];
+    items.forEach((item, idx) => {
+      if (!item || typeof item !== "object") return;
+      const itemId = Number(pick(item, "itemId", "ItemId"));
+      const qty = Math.max(
+        1,
+        Math.min(9999, Math.floor(Number(pick(item, "quantity", "Quantity") ?? 1)) || 1)
+      );
+      const book = skillBookOfItem(itemId, pick(item, "name", "Name"));
+      if (!book) return;
+      if (!claimLootDrop(entry, idx, itemId, qty, owner)) return;
+      noteSkillBookDrop(book, qty, owner);
+    });
+  }
+  function noteSkillBookDrop(book, qty, owner) {
+    const now = Date.now();
+    const s = state.books;
+    const isSelf = owner?.self !== false;
+    const ownerName = isSelf ? "" : owner?.name || "队友";
+    s.sessionTotal += qty;
+    if (isSelf) s.sessionSelf += qty;
+    else s.sessionTeam += qty;
+    const agg = s.sessionByItem[book.itemId] || (s.sessionByItem[book.itemId] = {
+      itemId: book.itemId,
+      name: book.name,
+      qty: 0,
+      selfQty: 0,
+      teamQty: 0,
+      spellId: book.spellId,
+      tier: book.tier,
+    });
+    agg.qty += qty;
+    if (isSelf) agg.selfQty += qty;
+    else agg.teamQty += qty;
+    agg.name = book.name;
+    agg.spellId = book.spellId;
+    agg.tier = book.tier;
+    s.recent.unshift({
+      at: now,
+      itemId: book.itemId,
+      qty,
+      name: book.name,
+      spellId: book.spellId,
+      tier: book.tier,
+      ownerId: owner?.id || "",
+      ownerName,
+      self: isSelf,
+    });
+    if (s.recent.length > 20) s.recent.length = 20;
+    console.log(
+      `[FishIdle战斗] ${isSelf ? "" : ownerName + " "}出技能书：${shortBookName(book.name)} ×${qty}` +
+        `（本场 ${s.sessionTotal} 本，自己 ${s.sessionSelf} / 队友 ${s.sessionTeam}）`
+    );
+    playBookChime();
+    paintBookToast();
+    if (HUD_MODULES.legacyBar) renderCombatHud();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
+  }
+  function resetBookSession() {
+    state.books.sessionTotal = 0;
+    state.books.sessionSelf = 0;
+    state.books.sessionTeam = 0;
+    state.books.sessionByItem = {};
+  }
   function onCombatTick(arg) {
     if (!arg) return;
     // v5.1.0：服务端 tick 带 seq，网络重发/乱序时同一帧会被收到多次；
@@ -1461,6 +1619,7 @@
     syncPlayersFromArg(arg);
     syncMonstersFromArg(arg);
     eventList(arg).forEach(ingestEvent);
+    eventList(arg).forEach(ingestLootEvent); // v5.4.0：loot 事件也可能随 tick 到达
     maybeIngestSkillProgress(arg); // v4.3.0 战斗 tick 里也可能带技能进度
     const st = arg.state || arg.State;
     if (st) {
@@ -1484,7 +1643,7 @@
       return;
     }
     renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
   }
   function combatRate(total) {
     // v5.1.0：统一使用本轮渲染算好的有效时长（游戏 startedAt / 重置时刻），
@@ -1555,19 +1714,9 @@
     if (!document.body) return null;
     hud = document.createElement("div");
     hud.id = "fi-combat-hud";
-    hud.innerHTML = `
-      <button type="button" class="fi-restore" title="显示战斗统计">战斗</button>
-      <div class="fi-blocks"></div>
-    `;
+    hud.innerHTML = `<div class="fi-blocks"></div>`;
     document.body.appendChild(hud);
-    hud.querySelector(".fi-restore").addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      saveHudHidden(false);
-      applyHudHidden(hud);
-    });
     applyHudPos(hud, state.hudPos);
-    applyHudHidden(hud);
     bindHudDrag(hud);
     return hud;
   }
@@ -1598,13 +1747,13 @@
         <span class="fi-death"></span>
       </div>
       <div class="fi-row fi-row-potion"></div>
+      <div class="fi-row fi-row-book" style="display:none"></div>
     `;
     block.querySelector(".fi-reset").addEventListener("click", resetCombatMeter);
     block.querySelector(".fi-hide").addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      saveHudHidden(true);
-      applyHudHidden();
+      setPanelModule("legacyBar", false); // v5.2.0：只隐藏顶部条本身，不影响面板
     });
     return block;
   }
@@ -1624,10 +1773,10 @@
       document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
       return;
     }
-    applyHudHidden(hud);
     clearIdleHud(wrap);
     const list = fighterList();
     const selfId = String(characterId() || "");
+    const bookModel = bookAlertModel(Date.now()); // v5.4.0：顶栏也显示最近 12 秒的技能书提示
     // v5.1.0：优先用游戏的 combatState.startedAt（与游戏内“战斗时长”完全一致），
     // 重置后以重置时刻为起点；旧版用 DOM 文本猜时长，容易抓错，导致秒伤不对。
     const elapsedSec = combatElapsedSec(gameCombatSnapshot());
@@ -1675,10 +1824,19 @@
       const potionEl = block.querySelector(".fi-row-potion");
       potionEl.style.display = "";
       potionEl.textContent = isSelf ? (potionHudText() || "药 —") : "药 —";
+      const bookEl = block.querySelector(".fi-row-book");
+      if (bookEl) {
+        const showBook = isSelf && bookModel;
+        bookEl.style.display = showBook ? "" : "none";
+        if (showBook) bookEl.textContent = bookAlertText(bookModel);
+      }
     });
     while (wrap.children.length > list.length) wrap.lastChild.remove();
-    paintCombatSkillXph();
-    paintHitRatePanel();
+    // v5.2.0：侧栏贴片也按各自开关重绘，避免顶部条刷新时把刚隐藏的贴片又建出来
+    if (HUD_MODULES.skillXph) paintCombatSkillXph();
+    else document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
+    if (HUD_MODULES.hitRate) paintHitRatePanel();
+    else document.getElementById("fi-hit-rate")?.remove();
   }
   function getGameCombatSeconds() {
     const els = document.querySelectorAll("div, span, p");
@@ -1978,6 +2136,13 @@
         flex-wrap: wrap;
         white-space: normal;
       }
+      #fi-combat-hud .fi-row-book {
+        color: #fbbf24;
+        font-size: 13px;
+        min-height: 1.2em;
+        flex-wrap: wrap;
+        white-space: normal;
+      }
       #fi-combat-hud .fi-name { color: #93c5fd; }
       #fi-combat-hud .fi-idle {
         color: #999;
@@ -2005,21 +2170,6 @@
       #fi-combat-hud .fi-xp { color: #60a5fa; }
       #fi-combat-hud .fi-death { color: #fda4af; }
       #fi-combat-hud .fi-potion { color: #c4b5fd; }
-      #fi-combat-hud .fi-restore {
-        display: none;
-        align-self: flex-start;
-        cursor: pointer;
-        color: #cbd5e1;
-        background: rgba(8, 12, 18, .88);
-        border: 1px solid #2a3548;
-        border-radius: 8px;
-        padding: 4px 10px;
-        font-size: 13px;
-        font-weight: 700;
-        letter-spacing: 0;
-        pointer-events: auto;
-      }
-      #fi-combat-hud .fi-restore:hover { background: #1e293b; color: #e2e8f0; }
       .fi-skill-xph {
         color: #60a5fa;
         font-size: 11px;
@@ -2046,6 +2196,27 @@
         white-space: nowrap;
       }
       #fi-hit-rate .fi-hit-line { letter-spacing: .02em; }
+      /* v5.2.0：手机窄屏下的顶部紧凑条，允许换行，避免超出屏幕 */
+      @media (max-width: 640px) {
+        #fi-combat-hud {
+          top: 6px;
+          max-width: calc(100vw - 12px);
+          font-size: 12px;
+          gap: 6px;
+        }
+        #fi-combat-hud .fi-block { padding: 6px 8px; gap: 4px; border-radius: 8px; }
+        #fi-combat-hud .fi-row { gap: 8px; }
+        #fi-combat-hud .fi-row-stats {
+          flex-wrap: wrap;
+          white-space: normal;
+          justify-content: center;
+          row-gap: 3px;
+        }
+        #fi-combat-hud .fi-row-potion { font-size: 11px; }
+        #fi-combat-hud .fi-row-book { font-size: 11px; }
+        #fi-combat-hud .fi-reset,
+        #fi-combat-hud .fi-hide { font-size: 10px; padding: 0 5px; }
+      }
     `;
     (document.head || document.documentElement).appendChild(css);
   }
@@ -2060,13 +2231,22 @@
   const PANEL_POS_KEY = "fi-combat-panel-pos";
   const PANEL_COLLAPSE_KEY = "fi-combat-panel-collapse";
   const HUD_MODULES_LS = "fi-combat-hud-modules";
+  // v5.3.0：清理旧版本注入的游戏设置页残留（新版本不再提供设置页入口）
+  setTimeout(() => {
+    try {
+      document.getElementById("fi-settings-tab")?.remove();
+      document.getElementById("fi-settings-pane")?.remove();
+      document.getElementById("fi-settings-style")?.remove();
+    } catch (_) {}
+  }, 0);
   const HUD_MODULES = {
     panel: true,
     legacyBar: false,
     deathAlert: true,
+    bookAlert: true, // v5.4.0：技能书掉落时的浮层/面板/顶栏/画中画/标题提示
+    bookSound: false, // v5.4.0：技能书提示音（默认关闭，可在 ⚙ 里打开）
     hitRate: true,
     skillXph: true,
-    chatRepeat: true,
   };
   try {
     const saved = JSON.parse(localStorage.getItem(HUD_MODULES_LS) || "{}");
@@ -2078,19 +2258,19 @@
   const LAYOUT_LS = "fi-combat-hud-layout";
   const HUD_GROUPS = [
     { key: "overview", label: "战斗概览", desc: "区域、生命、击杀、时长、死亡" },
-    { key: "damage", label: "伤害统计", desc: "秒伤、总伤害、承伤、回复" },
+    { key: "damage", label: "伤害与队伍", desc: "自己与队友的总伤/秒伤/承伤/回复/死亡对照表" },
     { key: "economy", label: "经验与金币", desc: "总经验、经验/时、分均金币、累计金币" },
-    { key: "party", label: "队伍", desc: "队友秒伤、承伤与死亡" },
     { key: "potions", label: "药剂", desc: "药剂余量与耗尽预计" },
     { key: "hits", label: "命中率", desc: "按怪实战命中率（面板内）" },
     { key: "skills", label: "技能经验", desc: "各战斗技能经验/时与升级预计" },
+    { key: "books", label: "技能书", desc: "本场技能书掉落数量、最近一本与学习状态" },
     { key: "last", label: "上一场摘要", desc: "战斗结束后显示上一场统计" },
   ];
   const LAYOUT_PRESETS = {
     minimal: { label: "极简", groups: ["damage"] },
-    standard: { label: "标准", groups: ["overview", "damage", "economy", "party", "potions"] },
+    standard: { label: "标准", groups: ["overview", "damage", "economy", "potions", "books"] },
     full: { label: "完整", groups: HUD_GROUPS.map((g) => g.key) },
-    profit: { label: "收益", groups: ["economy", "potions", "skills"] },
+    profit: { label: "收益", groups: ["economy", "potions", "skills", "books"] },
     custom: { label: "自定义", groups: null },
   };
   const LAYOUT_PRESET_ORDER = ["minimal", "standard", "full", "profit"];
@@ -2126,12 +2306,13 @@
     if (!f) return 0;
     return Number(hudLayout.rawDamage ? f.takenRaw || 0 : f.taken || 0) || 0;
   }
-  const HUD_MODULE_DEFS = [
-    { key: "panel", label: "悬浮面板", desc: "战斗统计 HUD 面板：分区展示、拖动、收起、置顶小窗与死亡告警" },
+  // v5.3.0：HUD ⚙ 选项里的“附加显示”，复读不在其中（始终开启）
+  const EXTRA_TOGGLES = [
+    { key: "hitRate", label: "命中率贴片", desc: "战斗中在队友卡片右侧显示按怪的实战命中率" },
+    { key: "skillXph", label: "技能经验贴片", desc: "在战斗技能条目上显示经验速率与升级预计" },
     { key: "deathAlert", label: "死亡告警", desc: "死亡时面板闪烁红色横幅，并在浏览器标题上提示" },
-    { key: "hitRate", label: "命中率侧栏贴片", desc: "战斗中在队友卡片右侧显示按怪的实战命中率" },
-    { key: "skillXph", label: "技能经验侧栏贴片", desc: "在战斗技能条目上显示经验速率与升一级预计时间" },
-    { key: "chatRepeat", label: "聊天复读按钮", desc: "鼠标悬停聊天消息时显示复读按钮" },
+    { key: "bookAlert", label: "技能书提示", desc: "掉落技能书时弹出金色浮层，并同步到面板/顶栏/画中画/标题" },
+    { key: "bookSound", label: "技能书提示音", desc: "掉落技能书时播放一声短提示音" },
   ];
   let panelEl = null;
   let panelLastHtml = null;
@@ -2142,11 +2323,14 @@
   let pipCtx = null;
   let pipStream = null;
   let pipError = null;
+  let pipLockedH = 0; // v5.3.2：本次画中画会话已使用过的最大高度，只增不减，避免结束后窗口突然放大
   const PIP_SCALE = 2;
   const PIP_W = 340;
+  const PIP_MIN_H = 220;
   let titleAlertOn = false;
   let titleBase = "";
   let titleAliveSince = 0;
+  let titleAlertText = ""; // 当前写入的告警标题，恢复时只改回自己写过的那个
   const TITLE_ALERT = "☠ FishIdle 死亡告警"; // 与 FishIdle HUD 使用同一标题，避免两个脚本互相覆盖
 
   function getPiniaStore(id) {
@@ -2189,11 +2373,37 @@
        <span class="fi-p-label"${o.lo ? ` style="opacity:${o.lo};"` : ""}>${escHtml(label)}</span>
        <span class="fi-p-val"${o.accent ? ` style="color:${o.accentColor || "#7fd4a0"};${o.bold ? "font-weight:600;" : ""}"` : ""}>${escHtml(value)}</span>
      </div>`;
-  const panelSection = (s) =>
-    `<div class="fi-p-sec">
-       <div class="fi-p-sec-title">${escHtml(s.title)}</div>
-       ${s.rows.map((r) => panelRow(r.label, r.value, r)).join("")}
-     </div>`;
+  function panelSection(s) {
+    const title = `<div class="fi-p-sec-title">${escHtml(s.title)}</div>`;
+    if (s.table) {
+      const head = s.table.columns
+        .map(
+          (c) =>
+            `<span class="fi-p-td" data-col="${c.key}"${c.title ? ` title="${escHtml(c.title)}"` : ""}>${escHtml(c.label)}</span>`
+        )
+        .join("");
+      const rows = s.table.rows
+        .map((r) => {
+          const cells = s.table.columns
+            .map((c) => {
+              const value = c.key === "name" ? r.name : r[c.key];
+              const titleAttr = c.key === "name" && r.title
+                ? ` title="${escHtml(r.title)}"`
+                : c.title
+                  ? ` title="${escHtml(c.title)}"`
+                  : "";
+              return `<span class="fi-p-td" data-col="${c.key}"${titleAttr}>${escHtml(value)}</span>`;
+            })
+            .join("");
+          return `<div class="fi-p-tr${r.self ? " fi-p-tr-self" : ""}" data-player="${escHtml(r.id)}">${cells}</div>`;
+        })
+        .join("");
+      return `<div class="fi-p-sec">${title}<div class="fi-p-table"><div class="fi-p-tr fi-p-th">${head}</div>${rows}</div></div>`;
+    }
+    return `<div class="fi-p-sec">${title}${s.rows
+      .map((r) => (r.sub ? `<div class="fi-p-sub">${escHtml(r.sub)}</div>` : panelRow(r.label, r.value, r)))
+      .join("")}</div>`;
+  }
   function fmtSpan(sec) {
     if (!Number.isFinite(sec) || sec < 0) return "—";
     sec = Math.round(sec);
@@ -2205,6 +2415,224 @@
     if (h > 0) return `${h}时${m}分`;
     if (m > 0) return `${m}分${s}秒`;
     return `${s}秒`;
+  }
+  // ---- v5.4.0 技能书提示模型 / 浮层 / 提示音 ----
+  function recentBookItems(now) {
+    const map = new Map();
+    for (const d of state.books.recent) {
+      if (now - d.at > BOOK_ALERT_MS) continue;
+      // 同一个物品按“书 + 掉落者”合并：自己的和队友的分开显示
+      const key = `${d.itemId}|${d.ownerId || ""}`;
+      const cur = map.get(key);
+      if (cur) {
+        cur.qty += d.qty;
+        if (d.at > cur.at) {
+          cur.at = d.at;
+          cur.name = d.name;
+          cur.spellId = d.spellId;
+          cur.tier = d.tier;
+          cur.ownerName = d.ownerName;
+          cur.self = d.self;
+        }
+      } else {
+        map.set(key, { ...d });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.at - a.at);
+  }
+  function bookAlertModel(now) {
+    if (!HUD_MODULES.bookAlert) return null;
+    const items = recentBookItems(now).map((d) => {
+      const selfDrop = d.self !== false;
+      const learn = selfDrop ? spellLearnInfo(d.spellId) : null;
+      return {
+        ...d,
+        self: selfDrop,
+        known: learn ? learn.known : null,
+        level: learn ? learn.level : null,
+        // 队友背包/已学状态在客户端拿不到，不能拿自己的库存冒充
+        stock: selfDrop ? inventoryBookCount(d.itemId) : null,
+      };
+    });
+    return items.length ? { items } : null;
+  }
+  function bookAlertText(m, max = 52) {
+    if (!m || !m.items || !m.items.length) return "";
+    const parts = m.items.slice(0, 3).map((i) => {
+      const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
+      return `${who}${shortBookName(i.name)} ×${i.qty}`;
+    });
+    let text = `📖 出技能书：${parts.join("、")}${m.items.length > 3 ? ` 等${m.items.length}种` : ""}`;
+    if (text.length > max) text = text.slice(0, max - 1) + "…";
+    return text;
+  }
+  function bookMetaText(item) {
+    const bits = [];
+    if (item.spellId != null) {
+      const spell = getGameStore()?.spellById?.(item.spellId);
+      if (spell?.name) bits.push(`技能：${spell.name}`);
+    }
+    if (item.self !== false) {
+      if (item.known === true) bits.push(item.level != null ? `Lv.${item.level}` : "已学");
+      else if (item.known === false) bits.push("未学习");
+      if (item.stock != null && item.stock > 0) bits.push(`背包 ${item.stock} 本`);
+    }
+    return bits.join(" · ");
+  }
+  function booksSection(now) {
+    if (!hudLayout.groups.books) return null;
+    const s = state.books;
+    if (!s.sessionTotal) return null;
+    const teamTotal = s.sessionTeam || 0;
+    const summary = teamTotal > 0
+      ? `${s.sessionTotal} 本 · 自己 ${s.sessionSelf} / 队友 ${teamTotal}`
+      : `${s.sessionTotal} 本`;
+    const rows = [{ label: "本场掉落", value: summary, accent: true, accentColor: "#fbbf24" }];
+    const list = Object.values(s.sessionByItem).sort((a, b) => b.qty - a.qty);
+    list.slice(0, 6).forEach((it) => {
+      let value = `×${it.qty}`;
+      const selfQty = it.selfQty || 0;
+      const teamQty = it.teamQty || 0;
+      if (teamQty > 0) {
+        value += selfQty > 0 ? ` · 自己 ${selfQty} / 队友 ${teamQty}` : ` · 队友 ${teamQty}`;
+      } else {
+        const learn = spellLearnInfo(it.spellId);
+        if (learn) value += learn.known ? (learn.level != null ? ` · Lv.${learn.level}` : " · 已学") : " · 未学";
+      }
+      rows.push({ label: shortBookName(it.name), value });
+    });
+    if (list.length > 6) rows.push({ label: `…另有 ${list.length - 6} 种`, value: "" });
+    const last = s.recent[0];
+    if (last) {
+      const who = last.self === false ? `${last.ownerName || "队友"} · ` : "";
+      rows.push({
+        label: "最近",
+        value: `${who}${shortBookName(last.name)} ×${last.qty} · ${fmtSpan(Math.max(1, (now - last.at) / 1000))}前`,
+      });
+    }
+    return { title: "技能书", rows };
+  }
+  let bookAudioCtx = null;
+  let lastBookChimeAt = 0;
+  function primeBookAudio() {
+    try {
+      const AC = win.AudioContext || win.webkitAudioContext;
+      if (!AC) return;
+      bookAudioCtx = bookAudioCtx || new AC();
+      if (bookAudioCtx.state === "suspended") bookAudioCtx.resume?.()?.catch?.(() => {});
+    } catch (_) {}
+  }
+  function playBookChime() {
+    if (!HUD_MODULES.bookSound) return;
+    const now = Date.now();
+    if (now - lastBookChimeAt < 400) return;
+    lastBookChimeAt = now;
+    try {
+      primeBookAudio();
+      const ctx = bookAudioCtx;
+      if (!ctx) return;
+      const start = ctx.currentTime;
+      [880, 1174.66].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        const t = start + i * 0.12;
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.exponentialRampToValueAtTime(0.07, t + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.18);
+      });
+    } catch (_) {}
+  }
+  function injectBookStyle() {
+    if (document.getElementById("fi-book-toast-style")) return;
+    const css = document.createElement("style");
+    css.id = "fi-book-toast-style";
+    css.textContent = `
+      #fi-book-toast {
+        position: fixed;
+        top: 64px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 2147483001;
+        pointer-events: none;
+        max-width: min(92vw, 420px);
+        padding: 8px 14px 9px;
+        border-radius: 10px;
+        border: 1px solid #f59e0b;
+        background: rgba(40, 28, 8, .96);
+        color: #fde68a;
+        font: 12px/1.5 system-ui, sans-serif;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, .5);
+        animation: fi-book-pop .18s ease-out;
+      }
+      #fi-book-toast .fi-book-title {
+        font-weight: 800;
+        font-size: 13px;
+        letter-spacing: .02em;
+        color: #fbbf24;
+        margin-bottom: 2px;
+      }
+      #fi-book-toast .fi-book-item {
+        font-weight: 700;
+        color: #fef3c7;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #fi-book-toast .fi-book-meta {
+        font-size: 11px;
+        color: rgba(253, 230, 138, .75);
+        margin-bottom: 2px;
+      }
+      #fi-book-toast .fi-book-meta:last-child { margin-bottom: 0; }
+      @keyframes fi-book-pop {
+        from { opacity: 0; transform: translate(-50%, -8px); }
+        to { opacity: 1; transform: translate(-50%, 0); }
+      }
+      @media (max-width: 640px) {
+        #fi-book-toast { top: 56px; font-size: 11px; padding: 7px 10px; }
+      }
+    `;
+    (document.head || document.documentElement).appendChild(css);
+  }
+  function ensureBookToast() {
+    injectBookStyle();
+    let el = document.getElementById("fi-book-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "fi-book-toast";
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+  function removeBookToast() {
+    document.getElementById("fi-book-toast")?.remove();
+  }
+  function paintBookToast() {
+    const m = bookAlertModel(Date.now());
+    if (!m) {
+      removeBookToast();
+      return;
+    }
+    if (!document.body) return;
+    const el = ensureBookToast();
+    const sig = m.items
+      .map((i) => `${i.itemId}:${i.ownerId}:${i.qty}:${i.known}:${i.level}:${i.stock}`)
+      .join("|");
+    if (el.dataset.sig === sig) return;
+    el.dataset.sig = sig;
+    const items = m.items.slice(0, 3).map((i) => {
+      const meta = bookMetaText(i);
+      const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
+      return `<div class="fi-book-item">${escHtml(who + i.name)} ×${i.qty}</div>${meta ? `<div class="fi-book-meta">${escHtml(meta)}</div>` : ""}`;
+    });
+    const more = m.items.length > 3 ? `<div class="fi-book-meta">…等 ${m.items.length} 种</div>` : "";
+    el.innerHTML = `<div class="fi-book-title">📖 出技能书</div>${items.join("")}${more}`;
   }
   function parseStartedMs(snap) {
     const t = snap?.startedAt;
@@ -2255,35 +2683,69 @@
   function alertText(a) {
     return a?.reviveIn != null ? `☠ 已死亡（${fmtSpan(a.reviveIn)} 后复活）` : "☠ 已死亡";
   }
-  function applyPanelTitle(alert, now) {
-    if (!HUD_MODULES.deathAlert) {
+  function applyPanelTitle(alert, bookAlert, now) {
+    if (!HUD_MODULES.deathAlert) alert = null;
+    if (!HUD_MODULES.bookAlert) bookAlert = null;
+    const wanted = alert ? TITLE_ALERT : bookAlert ? BOOK_TITLE : "";
+    if (!wanted) {
       if (titleAlertOn) {
-        if (document.title === TITLE_ALERT && titleBase) document.title = titleBase;
-        titleAlertOn = false;
-        titleAliveSince = 0;
+        if (!titleAliveSince) titleAliveSince = now;
+        if (now - titleAliveSince > 3000) {
+          const ours = document.title === TITLE_ALERT || (titleAlertText && document.title === titleAlertText);
+          titleAlertOn = false;
+          titleAlertText = "";
+          if (ours && titleBase) document.title = titleBase;
+        }
       }
       return;
     }
-    if (alert) {
-      if (!titleAlertOn) {
-        // 如果标题已经被 FishIdle HUD 的告警占用，则不要把它记成“原本的标题”，让 HUD 负责恢复
-        titleBase = document.title === TITLE_ALERT ? "" : document.title;
-        titleAlertOn = true;
-      }
-      titleAliveSince = 0;
-      if (document.title !== TITLE_ALERT) document.title = TITLE_ALERT;
-    } else if (titleAlertOn) {
-      if (!titleAliveSince) titleAliveSince = now;
-      if (now - titleAliveSince > 3000) {
-        titleAlertOn = false;
-        if (document.title === TITLE_ALERT && titleBase) document.title = titleBase;
-      }
+    if (!titleAlertOn) {
+      // 如果标题已经被 FishIdle HUD 的告警占用，则不要把它记成“原本的标题”，让 HUD 负责恢复
+      titleBase = document.title === TITLE_ALERT ? "" : document.title;
+      titleAlertOn = true;
     }
+    titleAlertText = wanted;
+    titleAliveSince = 0;
+    if (document.title !== wanted) document.title = wanted;
+  }
+  function damageTableSection(rate) {
+    const selfId = String(characterId() || "");
+    const tableRows = fighterList().map((f) => {
+      const isSelf = String(f.id) === selfId;
+      const type = f.type ? COMBAT_TYPE_CN[f.type] || f.type : "";
+      return {
+        id: String(f.id),
+        self: isSelf,
+        name: isSelf ? "自己" : f.name || `#${f.id}`,
+        title: [f.name || (isSelf ? "自己" : `#${f.id}`), type].filter(Boolean).join(" · "),
+        total: fmtGold(dealtOf(f)),
+        dps: fmtRate(rate(dealtOf(f))),
+        taken: fmtRate(rate(takenOf(f))),
+        heal: fmtRate(rate(f.healed)),
+        deaths: String(f.deaths || 0),
+      };
+    });
+    if (!tableRows.length) return null;
+    return {
+      title: tableRows.length > 1 ? "伤害与队伍" : "伤害",
+      table: {
+        columns: [
+          { key: "name", label: "玩家" },
+          { key: "total", label: "总伤" },
+          { key: "dps", label: "秒伤" },
+          { key: "taken", label: "承伤", title: "每秒承伤" },
+          { key: "heal", label: "回复", title: "每秒回复" },
+          { key: "deaths", label: "死亡" },
+        ],
+        rows: tableRows,
+      },
+    };
   }
   function buildPanelModel() {
     const now = Date.now();
     const snap = gameCombatSnapshot();
     const alert = panelDeathAlert(now, snap);
+    const bookAlert = bookAlertModel(now); // v5.4.0：最近 12 秒的技能书掉落横幅
     const status = panelStatusText(now, snap);
     const sections = [];
     const G = hudLayout.groups;
@@ -2308,19 +2770,22 @@
           title: "上一场",
           rows: [
             { label: "时长", value: fmtSpan(elapsed) },
-            { label: "秒伤", value: fmtRate(rate(dealtOf(self))), accent: true, accentColor: "#f87171" },
-            { label: "总伤害", value: fmtGold(dealtOf(self)) },
-            { label: "承伤", value: fmtRate(rate(takenOf(self))), accent: true, accentColor: "#fbbf24" },
-            { label: "回复", value: fmtRate(rate(self?.healed)), accent: true, accentColor: "#4ade80" },
             { label: "总经验", value: fmtGold(state.combat.xp || 0) },
             { label: "分均金币", value: fmtGold(rate(state.combat.gold) * 60) },
-            { label: "死亡", value: String(self?.deaths || 0) },
             { label: "状态", value: "等待下一场战斗" },
           ],
         });
-        return { status, sections, alert, empty: null };
+        if (G.damage) {
+          const tableSection = damageTableSection(rate);
+          if (tableSection) sections.push(tableSection);
+        }
+        if (G.books) {
+          const books = booksSection(now);
+          if (books) sections.push(books);
+        }
+        return { status, sections, alert, bookAlert, empty: null };
       }
-      return { status, sections, alert, empty: idleHudText() };
+      return { status, sections, alert, bookAlert, empty: idleHudText() };
     }
     if (G.overview) {
       const fightRows = [];
@@ -2342,16 +2807,10 @@
       sections.push({ title: "战斗概览", rows: fightRows });
     }
 
+    // v5.3.1：自己与队友用同一张表逐项对照（总伤/秒伤/承伤/回复/死亡）
     if (G.damage) {
-      sections.push({
-        title: "伤害",
-        rows: [
-          { label: "秒伤", value: fmtRate(rate(dealtOf(self))), accent: true, accentColor: "#f87171" },
-          { label: "总伤害", value: fmtGold(dealtOf(self)) },
-          { label: "承伤/秒", value: fmtRate(rate(takenOf(self))), accent: true, accentColor: "#fbbf24" },
-          { label: "回复/秒", value: fmtRate(rate(self?.healed)), accent: true, accentColor: "#4ade80" },
-        ],
-      });
+      const tableSection = damageTableSection(rate);
+      if (tableSection) sections.push(tableSection);
     }
 
     if (G.economy) {
@@ -2363,19 +2822,6 @@
       ];
       if (state.lastGold) outRows.push({ label: "累计金币", value: fmtGold(state.lastGold) });
       sections.push({ title: "收益", rows: outRows });
-    }
-
-    if (G.party) {
-      const party = fighterList().filter((f) => String(f.id) !== selfId);
-      if (party.length) {
-        const rows = party.map((f) => {
-          const type = f.type ? COMBAT_TYPE_CN[f.type] || f.type : "";
-          const bits = [`秒伤 ${fmtRate(rate(dealtOf(f)))}`, `承伤 ${fmtRate(rate(takenOf(f)))}`];
-          if (f.deaths) bits.push(`☠${f.deaths}`);
-          return { label: [f.name || `#${f.id}`, type].filter(Boolean).join(" · "), value: bits.join(" · ") };
-        });
-        sections.push({ title: "队伍", rows });
-      }
     }
 
     if (G.potions) {
@@ -2423,7 +2869,12 @@
         sections.push({ title: "技能经验", rows });
       }
     }
-    return { status, sections, alert, empty: sections.length ? null : "未选择显示内容（点击 ▦ 设置）" };
+
+    if (G.books) {
+      const books = booksSection(now);
+      if (books) sections.push(books);
+    }
+    return { status, sections, alert, bookAlert, empty: sections.length ? null : "未选择显示内容（点击 ⚙ 设置）" };
   }
   function injectPanelStyle() {
     if (document.getElementById("fi-combat-panel-style")) return;
@@ -2517,6 +2968,45 @@
         letter-spacing: 1px;
         opacity: .5;
       }
+      #fi-combat-panel .fi-p-sub {
+        margin: 6px 0 2px;
+        padding-top: 4px;
+        border-top: 1px solid rgba(255, 255, 255, .06);
+        font-size: 10px;
+        letter-spacing: 1px;
+        opacity: .5;
+      }
+      #fi-combat-panel .fi-p-table {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        overflow-x: auto;
+      }
+      #fi-combat-panel .fi-p-tr {
+        display: grid;
+        grid-template-columns: minmax(58px, 1.5fr) repeat(5, minmax(0, 1fr));
+        gap: 4px;
+        align-items: center;
+        min-width: 250px;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      #fi-combat-panel .fi-p-th {
+        font-size: 9px;
+        letter-spacing: .5px;
+        opacity: .45;
+        padding-bottom: 2px;
+        border-bottom: 1px solid rgba(255, 255, 255, .06);
+      }
+      #fi-combat-panel .fi-p-tr-self { color: #7fd4a0; font-weight: 600; }
+      #fi-combat-panel .fi-p-td {
+        text-align: right;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #fi-combat-panel .fi-p-td:first-child { text-align: left; }
+      #fi-combat-panel .fi-p-td[data-col="deaths"] { color: #fda4af; }
       #fi-combat-panel .fi-p-empty { opacity: .55; }
       #fi-combat-panel .fi-p-alert {
         margin: 2px 0 6px;
@@ -2528,29 +3018,12 @@
         text-align: center;
         animation: fi-p-blink 1s infinite alternate;
       }
-      #fi-combat-panel .fi-p-restore {
-        display: none;
-        cursor: pointer;
-        color: #cbd5e1;
-        background: rgba(8, 12, 18, .88);
-        border: 1px solid #2a3548;
-        border-radius: 8px;
-        padding: 4px 10px;
-        font-size: 13px;
-        font-weight: 700;
-        pointer-events: auto;
+      #fi-combat-panel .fi-p-alert--book {
+        background: #92400e;
+        color: #fef3c7;
+        animation: none;
       }
-      #fi-combat-panel .fi-p-restore:hover { background: #1e293b; color: #e2e8f0; }
-      #fi-combat-panel.fi-p-hidden {
-        background: none;
-        border: none;
-        box-shadow: none;
-        backdrop-filter: none;
-        min-width: 0;
-      }
-      #fi-combat-panel.fi-p-hidden .fi-p-inner { display: none; }
-      #fi-combat-panel.fi-p-hidden .fi-p-restore { display: inline-block; }
-      #fi-combat-panel .fi-p-config {
+      #fi-combat-panel .fi-p-options {
         padding: 8px 10px;
         border-bottom: 1px solid rgba(120, 160, 255, .14);
         background: rgba(255, 255, 255, .025);
@@ -2613,9 +3086,10 @@
         #fi-combat-panel .fi-p-title { font-size: 11px; letter-spacing: 0; }
         #fi-combat-panel .fi-p-btn { padding: 0 2px; font-size: 12px; }
         #fi-combat-panel .fi-p-status { max-width: 64px; }
+        #fi-combat-panel .fi-p-tr { font-size: 10px; gap: 3px; min-width: 240px; }
+        #fi-combat-panel .fi-p-th { font-size: 9px; }
         .fi-cfg-groups { gap: 4px 6px; }
       }
-      #fi-settings-pane[hidden] { display: none !important; }
     `;
     (document.head || document.documentElement).appendChild(css);
   }
@@ -2681,14 +3155,6 @@
     if (body) body.style.display = panelCollapsed ? "none" : "";
     if (btn) btn.textContent = panelCollapsed ? "＋" : "—";
   }
-  function applyPanelHidden() {
-    if (!panelEl) return;
-    const hidden = !!state.hudHidden;
-    panelEl.classList.toggle("fi-p-hidden", hidden);
-    panelEl.style.pointerEvents = hidden ? "none" : "";
-    const restore = panelEl.querySelector(".fi-p-restore");
-    if (restore) restore.style.pointerEvents = "auto";
-  }
   function syncKeepAliveUi() {
     if (!panelEl) return;
     const btn = panelEl.querySelector(".fi-p-ka");
@@ -2717,20 +3183,18 @@
     panelLastHtml = null;
     panelLastStatus = null;
     panelEl.innerHTML = `
-      <button type="button" class="fi-p-restore" title="显示战斗统计">战斗</button>
       <div class="fi-p-inner">
         <div class="fi-p-head">
           <span class="fi-p-title">⚔ 战斗统计</span>
           <span class="fi-p-status"></span>
           <span class="fi-p-spacer"></span>
           <button type="button" class="fi-p-btn fi-p-pip" title="置顶小窗（无网址栏，浏览器最小化仍可见）">📌</button>
-          <button type="button" class="fi-p-btn fi-p-bar" title="顶部紧凑战斗条">▤</button>
           <button type="button" class="fi-p-btn fi-p-ka" title="保持活跃">⚡</button>
-          <button type="button" class="fi-p-btn fi-p-cfg" title="显示内容与组合">▦</button>
+          <button type="button" class="fi-p-btn fi-p-opt" title="显示选项（内容组合 / 贴片 / 伤害口径）">⚙</button>
           <button type="button" class="fi-p-btn fi-p-min" title="收起/展开">—</button>
-          <button type="button" class="fi-p-btn fi-p-close" title="隐藏（油猴菜单可恢复）">✕</button>
+          <button type="button" class="fi-p-btn fi-p-close" title="隐藏悬浮面板（在油猴菜单点“显示悬浮面板”恢复）">✕</button>
         </div>
-        <div class="fi-p-config" data-fi-layout hidden></div>
+        <div class="fi-p-options" data-fi-layout hidden></div>
         <div class="fi-p-body"></div>
       </div>`;
     document.body.appendChild(panelEl);
@@ -2768,35 +3232,24 @@
       applyPanelCollapsed();
     });
     panelEl.querySelector(".fi-p-pip").addEventListener("click", togglePanelPip);
-    panelEl.querySelector(".fi-p-bar").addEventListener("click", () => setPanelModule("legacyBar", !HUD_MODULES.legacyBar));
-    panelEl.querySelector(".fi-p-cfg").addEventListener("click", () => {
-      const host = panelEl.querySelector(".fi-p-config");
+    panelEl.querySelector(".fi-p-ka").addEventListener("click", () => setKeepAlive(!keepAlive.on));
+    panelEl.querySelector(".fi-p-opt").addEventListener("click", () => {
+      const host = panelEl.querySelector(".fi-p-options");
       if (!host) return;
       const show = host.hidden;
       host.hidden = !show;
-      panelEl.querySelector(".fi-p-cfg").style.opacity = show ? "1" : ".7";
+      panelEl.querySelector(".fi-p-opt").style.opacity = show ? "1" : ".7";
       if (show) renderLayoutConfigs();
     });
-    panelEl.querySelector(".fi-p-ka").addEventListener("click", () => setKeepAlive(!keepAlive.on));
     panelEl.querySelector(".fi-p-close").addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      saveHudHidden(true);
-      applyHudHidden(panelEl);
-    });
-    panelEl.querySelector(".fi-p-restore").addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      saveHudHidden(false);
-      applyHudHidden(panelEl);
+      setPanelModule("panel", false); // v5.2.0：只隐藏悬浮面板本身
     });
     bindPanelDrag();
     applyPanelCollapsed();
-    applyPanelHidden();
     syncKeepAliveUi();
     syncPipBtn();
-    renderLayoutConfigs();
-    syncLegacyBtn();
     return panelEl;
   }
   async function togglePanelPip() {
@@ -2809,9 +3262,10 @@
       if (ours) return;
     }
     try {
+      pipLockedH = 0; // 新会话重新按当前内容适配
       pipCanvas = document.createElement("canvas");
       pipCanvas.width = PIP_W * PIP_SCALE;
-      pipCanvas.height = 220 * PIP_SCALE;
+      pipCanvas.height = PIP_MIN_H * PIP_SCALE;
       pipStream = pipCanvas.captureStream(2);
       pipCtx = pipCanvas.getContext("2d");
       pipVideo = document.createElement("video");
@@ -2838,6 +3292,7 @@
     pipCanvas = null;
     pipCtx = null;
     pipStream = null;
+    pipLockedH = 0;
     syncPipBtn();
   }
   function drawPanelPip(m) {
@@ -2847,10 +3302,20 @@
     const LH = 20;
     const lines = [{ text: "⚔ 战斗统计" + (m.status ? `  ${m.status}` : ""), font: "600 13px system-ui", color: "#dfe6f0" }];
     if (m.alert) lines.push({ banner: alertText(m.alert) });
+    if (m.bookAlert) lines.push({ banner: bookAlertText(m.bookAlert, 28), book: true });
     if (m.empty) lines.push({ text: m.empty, font: "12px system-ui", color: "rgba(223,230,240,.5)" });
     for (const s of m.sections) {
       lines.push({ text: s.title, font: "10px system-ui", color: "rgba(223,230,240,.45)", gap: 8 });
+      if (s.table) {
+        lines.push({ tableHead: true });
+        for (const row of s.table.rows) lines.push({ tableRow: row });
+        continue;
+      }
       for (const r of s.rows) {
+        if (r.sub) {
+          lines.push({ text: r.sub, font: "10px system-ui", color: "rgba(223,230,240,.45)", gap: 4 });
+          continue;
+        }
         lines.push({
           text: String(r.label),
           value: String(r.value),
@@ -2860,8 +3325,12 @@
         });
       }
     }
-    const H = Math.min(680, 34 + lines.length * LH + PAD * 2 + 8);
-    if (pipCanvas.height !== H * PIP_SCALE) pipCanvas.height = H * PIP_SCALE;
+    // v5.3.2：画中画高度只增不减。取消战斗后内容变短时不再缩小 canvas，
+    // 避免 Chrome 对变小后的视频重新缩放，出现“画中画突然变大很多”。
+    const naturalH = Math.min(680, 34 + lines.length * LH + PAD * 2 + 8);
+    const H = Math.max(pipLockedH, naturalH, PIP_MIN_H);
+    pipLockedH = H;
+    if (pipCanvas.height < H * PIP_SCALE) pipCanvas.height = H * PIP_SCALE;
     const c = pipCtx;
     c.setTransform(PIP_SCALE, 0, 0, PIP_SCALE, 0, 0);
     c.fillStyle = "#10141c";
@@ -2869,14 +3338,49 @@
     let y = PAD + 4;
     for (const l of lines) {
       if (l.gap) y += l.gap;
+      if (l.tableHead) {
+        const right = W - PAD;
+        c.font = "9px system-ui";
+        c.fillStyle = "rgba(223,230,240,.45)";
+        c.textBaseline = "middle";
+        c.textAlign = "left";
+        c.fillText("玩家", PAD, y + LH / 2);
+        c.textAlign = "right";
+        ["总伤", "秒伤", "承伤", "回复", "死亡"].forEach((label, i) =>
+          c.fillText(label, right - (4 - i) * 38, y + LH / 2)
+        );
+        c.textAlign = "left";
+        y += LH;
+        continue;
+      }
+      if (l.tableRow) {
+        const r = l.tableRow;
+        const right = W - PAD;
+        c.font = "11px system-ui";
+        c.textBaseline = "middle";
+        c.textAlign = "left";
+        c.fillStyle = r.self ? "#7fd4a0" : "#dfe6f0";
+        c.fillText(String(r.name), PAD, y + LH / 2, 150);
+        c.textAlign = "right";
+        c.fillStyle = r.self ? "#7fd4a0" : "rgba(223,230,240,.8)";
+        c.fillText(String(r.total), right - 4 * 38, y + LH / 2);
+        c.fillText(String(r.dps), right - 3 * 38, y + LH / 2);
+        c.fillText(String(r.taken), right - 2 * 38, y + LH / 2);
+        c.fillText(String(r.heal), right - 1 * 38, y + LH / 2);
+        c.fillStyle = "#fda4af";
+        c.fillText(String(r.deaths), right, y + LH / 2);
+        c.textAlign = "left";
+        y += LH;
+        continue;
+      }
       if (l.banner) {
-        c.fillStyle = "#b91c1c";
+        c.fillStyle = l.book ? "#92400e" : "#b91c1c";
         c.fillRect(PAD - 4, y, W - (PAD - 4) * 2, LH);
         c.fillStyle = "#fff";
         c.font = "700 12px system-ui";
         c.textBaseline = "middle";
-        const tw = c.measureText(l.banner).width;
-        c.fillText(l.banner, (W - tw) / 2, y + LH / 2);
+        const tw = Math.min(c.measureText(l.banner).width, W - PAD * 2);
+        c.fillText(l.banner, (W - tw) / 2, y + LH / 2, W - PAD * 2);
         y += LH;
         continue;
       }
@@ -2912,7 +3416,10 @@
       panelLastStatus = m.status;
     }
     const banner = m.alert ? `<div class="fi-p-alert">${escHtml(alertText(m.alert))}</div>` : "";
-    const html = banner + (m.empty
+    const bookBanner = m.bookAlert
+      ? `<div class="fi-p-alert fi-p-alert--book">${escHtml(bookAlertText(m.bookAlert))}</div>`
+      : "";
+    const html = banner + bookBanner + (m.empty
       ? `<div class="fi-p-empty">${escHtml(m.empty)}</div>`
       : m.sections.map(panelSection).join(""));
     const body = el.querySelector(".fi-p-body");
@@ -2922,11 +3429,9 @@
       body.scrollTop = scrollTop;
       panelLastHtml = html;
     }
-    applyPanelHidden();
     applyPanelCollapsed();
     syncKeepAliveUi();
     syncPipBtn();
-    syncLegacyBtn();
     renderPanelPip(m);
   }
   function updateCombatPanel() {
@@ -2937,7 +3442,7 @@
         getPiniaStore("combatVfx")?.prune?.();
       } catch (_) {}
     }
-    if (!HUD_MODULES.panel && !HUD_MODULES.deathAlert) {
+    if (!HUD_MODULES.panel && !HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert) {
       if (panelEl) removePanel();
       return;
     }
@@ -2948,7 +3453,7 @@
       return;
     }
     const m = buildPanelModel();
-    applyPanelTitle(m.alert, Date.now());
+    applyPanelTitle(m.alert, m.bookAlert, Date.now());
     if (!HUD_MODULES.panel) {
       if (panelEl) removePanel();
       return;
@@ -2970,17 +3475,7 @@
     const hud = document.getElementById("fi-combat-hud");
     if (hud) hud.style.display = "none";
   }
-  // ---- v5.1.0：显示内容组合 / 顶部紧凑条 / 伤害口径 ----
-  function syncLegacyBtn() {
-    if (!panelEl) return;
-    const btn = panelEl.querySelector(".fi-p-bar");
-    if (!btn) return;
-    btn.style.opacity = HUD_MODULES.legacyBar ? "1" : ".55";
-    btn.style.color = HUD_MODULES.legacyBar ? "#7fd4a0" : "";
-    btn.title = HUD_MODULES.legacyBar
-      ? "顶部紧凑战斗条：开（点击关闭）"
-      : "顶部紧凑战斗条：关（点击打开）";
-  }
+  // ---- v5.3.0：悬浮面板的 ⚙ 选项（内容组合 + 附加贴片），菜单不再管这些 ----
   function syncModuleCheckboxes() {
     document.querySelectorAll("input[data-fi-module]").forEach((cb) => {
       const key = cb.dataset.fiModule;
@@ -2996,12 +3491,17 @@
       (g) =>
         `<label class="fi-cfg-group" title="${g.desc}"><input type="checkbox" data-fi-group="${g.key}"${hudLayout.groups[g.key] ? " checked" : ""}><span>${g.label}</span></label>`
     ).join("");
-    return `<div class="fi-cfg-head">显示内容 <span>组合可一键切换，也可单独勾选</span></div>
+    const extras = EXTRA_TOGGLES.map(
+      (t) =>
+        `<label class="fi-cfg-group" title="${t.desc}"><input type="checkbox" data-fi-module="${t.key}"${HUD_MODULES[t.key] ? " checked" : ""}><span>${t.label}</span></label>`
+    ).join("");
+    return `<div class="fi-cfg-head">悬浮面板内容 <span>组合可一键切换，也可单独勾选</span></div>
       <div class="fi-cfg-chips">${chips}</div>
       <div class="fi-cfg-groups">${groups}</div>
+      <div class="fi-cfg-head">附加显示</div>
+      <div class="fi-cfg-groups fi-cfg-groups--extras">${extras}</div>
       <div class="fi-cfg-foot">
         <label title="关闭时与游戏内战斗统计一致（有效伤害，不含溢出）"><input type="checkbox" data-fi-raw${hudLayout.rawDamage ? " checked" : ""}> 伤害含溢出</label>
-        <button type="button" class="fi-cfg-btn" data-fi-bar>顶部紧凑战斗条：${HUD_MODULES.legacyBar ? "开" : "关"}</button>
         <button type="button" class="fi-cfg-btn" data-fi-reset>重置统计</button>
       </div>`;
   }
@@ -3014,10 +3514,9 @@
       el.scrollTop = scrollTop;
     });
     syncModuleCheckboxes();
-    syncLegacyBtn();
   }
   function refreshPanelNow() {
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
   }
   function setLayoutPreset(name) {
     if (!LAYOUT_PRESETS[name]) return;
@@ -3054,13 +3553,6 @@
         setLayoutPreset(preset.dataset.fiPreset);
         return;
       }
-      const bar = e.target.closest?.("[data-fi-bar]");
-      if (bar) {
-        e.preventDefault();
-        e.stopPropagation();
-        setPanelModule("legacyBar", !HUD_MODULES.legacyBar);
-        return;
-      }
       const reset = e.target.closest?.("[data-fi-reset]");
       if (reset) {
         e.preventDefault();
@@ -3079,22 +3571,39 @@
         return;
       }
       const raw = e.target.closest?.("[data-fi-raw]");
-      if (raw) setLayoutRaw(raw.checked);
+      if (raw) {
+        setLayoutRaw(raw.checked);
+        return;
+      }
+      const moduleCb = e.target.closest?.("[data-fi-module]");
+      if (moduleCb) {
+        const key = moduleCb.dataset.fiModule;
+        if (key in HUD_MODULES) setPanelModule(key, moduleCb.checked);
+      }
     },
     true
   );
-  // 油猴菜单也能开关顶部紧凑条 / 切换显示组合（不必进游戏设置页）
+  function persistHudModules() {
+    try {
+      localStorage.setItem(HUD_MODULES_LS, JSON.stringify(HUD_MODULES));
+    } catch (_) {}
+  }
+  // v5.3.0：油猴菜单只保留两条“显示”命令 + 调试；其余选项都在 HUD 的 ⚙ 里
   if (typeof GM_registerMenuCommand === "function") {
-    GM_registerMenuCommand("悬浮面板：开/关", () => {
-      setPanelModule("panel", !HUD_MODULES.panel);
+    GM_registerMenuCommand("显示悬浮面板", () => {
+      setPanelModule("panel", true);
+      console.log("[FishIdle战斗] 显示悬浮面板");
     });
-    GM_registerMenuCommand("顶部紧凑战斗条：开/关", () => {
-      setPanelModule("legacyBar", !HUD_MODULES.legacyBar);
+    GM_registerMenuCommand("显示顶部紧凑战斗条", () => {
+      setPanelModule("legacyBar", true);
+      console.log("[FishIdle战斗] 显示顶部紧凑战斗条");
     });
-    GM_registerMenuCommand("HUD 显示组合：极简 → 标准 → 完整 → 收益（点击切换）", () => {
-      const i = LAYOUT_PRESET_ORDER.indexOf(hudLayout.preset);
-      setLayoutPreset(LAYOUT_PRESET_ORDER[(i + 1) % LAYOUT_PRESET_ORDER.length]);
-      console.log("[FishIdle战斗] HUD 组合：" + LAYOUT_PRESETS[hudLayout.preset].label);
+    GM_registerMenuCommand("调试模式（控制台日志）", () => {
+      DEBUG = !DEBUG;
+      try {
+        localStorage.setItem("fi-combat-debug", DEBUG ? "1" : "0");
+      } catch (_) {}
+      console.log("[FishIdle战斗] 调试模式：" + (DEBUG ? "开" : "关"));
     });
   }
   function applyPanelModules() {
@@ -3102,8 +3611,8 @@
     if (!HUD_MODULES.panel) removePanel();
     if (!HUD_MODULES.hitRate) document.getElementById("fi-hit-rate")?.remove();
     if (!HUD_MODULES.skillXph) document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
-    if (!HUD_MODULES.chatRepeat) document.querySelectorAll(".fi-repeat-btn").forEach((n) => n.remove());
-    if (!HUD_MODULES.deathAlert) applyPanelTitle(null, Date.now());
+    if (!HUD_MODULES.bookAlert) removeBookToast();
+    if (!HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert) applyPanelTitle(null, null, Date.now());
     if (HUD_MODULES.legacyBar) {
       const hud = document.getElementById("fi-combat-hud");
       if (hud) hud.style.display = "";
@@ -3114,125 +3623,17 @@
       hideLegacyHud();
     }
     syncModuleCheckboxes();
-    syncLegacyBtn();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert) updateCombatPanel();
+    if (HUD_MODULES.bookAlert) paintBookToast(); // 重新打开提示时立即恢复浮层，不等 700ms 轮询
   }
   function setPanelModule(key, on) {
     if (!(key in HUD_MODULES)) return;
     HUD_MODULES[key] = !!on;
-    try {
-      localStorage.setItem(HUD_MODULES_LS, JSON.stringify(HUD_MODULES));
-    } catch (_) {}
+    if (key === "bookSound" && on) primeBookAudio();
+    persistHudModules();
     applyPanelModules();
     renderLayoutConfigs();
   }
-  // ---- v5.0.0：游戏设置页里的“战斗统计”模块开关（参考 FishIdle HUD 设置页） ----
-  const SETTINGS_TAB_ID = "fi-settings-tab";
-  const SETTINGS_PANE_ID = "fi-settings-pane";
-  let settingsTabOn = false;
-  let settingsTabBack = null;
-  function setSettingsTab(on) {
-    if (on && !settingsTabOn) {
-      settingsTabBack =
-        [...document.querySelectorAll(".settings-panel .sidebar-tab.active")].find((t) => t.id !== SETTINGS_TAB_ID) ?? null;
-      settingsTabBack?.classList.remove("active");
-    }
-    if (!on && settingsTabBack) {
-      settingsTabBack.classList.add("active");
-      settingsTabBack = null;
-    }
-    settingsTabOn = on;
-    document.getElementById(SETTINGS_TAB_ID)?.classList.toggle("active", on);
-    const pane = document.getElementById(SETTINGS_PANE_ID);
-    if (pane) {
-      // 用 hidden 属性 + !important CSS 兜底，避免 FishIdle HUD 的设置页把本面板放出来
-      pane.hidden = !on;
-      pane.style.display = on ? "" : "none";
-    }
-    const content = document.querySelector(".settings-panel .settings-content");
-    if (content) {
-      for (const child of content.children) {
-        if (child.id === SETTINGS_PANE_ID) continue;
-        // 其它脚本（如 FishIdle HUD）的设置面板：只在激活本页时隐藏，
-        // 取消激活时交给它自己恢复，避免把对方的设置页放出来。
-        if (child.id && child.id.endsWith("-settings-pane")) {
-          if (on) child.style.display = "none";
-          continue;
-        }
-        child.style.display = on ? "none" : "";
-      }
-    }
-  }
-  function installSettingsTab() {
-    const sidebar = document.querySelector(".settings-panel .settings-sidebar");
-    const content = document.querySelector(".settings-panel .settings-content");
-    const native = sidebar ? [...sidebar.querySelectorAll(".sidebar-tab")] : [];
-    if (!content || !native.length || document.getElementById(SETTINGS_TAB_ID)) return;
-    // 设置页重渲染后可能只剩下旧面板而标签被移除，先清掉再重建，避免重复 id
-    document.getElementById(SETTINGS_PANE_ID)?.remove();
-    setSettingsTab(false);
-    const tab = native[0].cloneNode(true);
-    tab.id = SETTINGS_TAB_ID;
-    tab.classList.remove("active");
-    const label = tab.querySelector(".tab-label");
-    if (label) label.textContent = "战斗统计";
-    const use = tab.querySelector("use");
-    if (use && document.getElementById("icon-magic")) use.setAttribute("xlink:href", "#icon-magic");
-    tab.addEventListener("click", () => setSettingsTab(true));
-    native[native.length - 1].after(tab);
-    const pane = document.createElement("div");
-    const host = content.firstElementChild;
-    const scopes = (host?.getAttributeNames() ?? []).filter((n) => n.startsWith("data-v-"));
-    pane.id = SETTINGS_PANE_ID;
-    pane.className = host?.className ?? "";
-    for (const n of scopes) pane.setAttribute(n, "");
-    pane.hidden = true;
-    pane.style.display = "none";
-    if (!document.getElementById("fi-settings-style")) {
-      const st = document.createElement("style");
-      st.id = "fi-settings-style";
-      st.textContent = "#fi-settings-pane[hidden] { display: none !important; }";
-      (document.head || document.documentElement).appendChild(st);
-    }
-    const sc = scopes.map((n) => `${n}=""`).join(" ");
-    pane.innerHTML = `<section class="section" ${sc}>
-        <div class="section-title" ${sc}>战斗统计 HUD</div>
-        <p class="hint" ${sc}>按模块开关，改动立即生效，并保存在本浏览器里。顶部紧凑战斗条和显示组合在下方设置。</p>
-        ${HUD_MODULE_DEFS.map((m) => `<label class="settings-option">
-          <input class="settings-check" type="checkbox" data-fi-module="${m.key}"${HUD_MODULES[m.key] ? " checked" : ""}>
-          <span ${sc}><strong ${sc}>${m.label}</strong><span class="hint" style="display:block;margin-top:2px;" ${sc}>${m.desc}</span></span>
-        </label>`).join("")}
-        <div style="margin-top:14px;padding-top:10px;border-top:1px solid rgba(255,255,255,.08);" data-fi-layout></div>
-      </section>`;
-    pane.addEventListener("change", (e) => {
-      const key = e.target?.dataset?.fiModule;
-      if (key && key in HUD_MODULES) setPanelModule(key, e.target.checked);
-    });
-    content.appendChild(pane);
-    renderLayoutConfigs();
-  }
-  document.addEventListener(
-    "click",
-    (e) => {
-      const t = e.target.closest?.(".settings-panel .sidebar-tab");
-      if (t && t.id !== SETTINGS_TAB_ID && settingsTabOn) setSettingsTab(false);
-    },
-    true
-  );
-  let navInstallTimer = 0;
-  const panelObserver = new MutationObserver(() => {
-    // 防抖重试：等这一批 DOM 变更稳定后再安装，避免设置页刚渲染时被节流漏掉
-    if (navInstallTimer) return;
-    navInstallTimer = setTimeout(() => {
-      navInstallTimer = 0;
-      try {
-        installSettingsTab();
-      } catch (_) {}
-    }, 400);
-  });
-  try {
-    panelObserver.observe(document.documentElement, { childList: true, subtree: true });
-  } catch (_) {}
   window.addEventListener("resize", () => {
     if (!panelEl) return;
     const rect = panelEl.getBoundingClientRect();
@@ -3256,8 +3657,9 @@
     else document.getElementById("fi-hit-rate")?.remove();
     if (HUD_MODULES.skillXph) paintCombatSkillXph();
     else document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
-    if (HUD_MODULES.chatRepeat) paintRepeatButtons();
-    else document.querySelectorAll(".fi-repeat-btn").forEach((n) => n.remove());
+    // v5.3.0：聊天复读始终显示，不再受任何 UI 开关影响
+    paintRepeatButtons();
+    paintBookToast(); // v5.4.0：技能书浮层到期自动移除
     updateCombatPanel(); // v5.0.0：HUD 面板
   }, 700);
 })();
