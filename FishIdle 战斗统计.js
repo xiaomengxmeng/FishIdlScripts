@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 战斗统计
 // @namespace    fishidle-market-tracker
-// @version      5.6.0
-// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币（只统计战斗掉落金币，交易行/邮件领取不计入）/按怪命中率/组队分块；战斗历史默认保存 72h，记录每场统计与技能书/超稀有/关注物品掉落时间线；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
+// @version      5.7.1
+// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币（只统计战斗掉落金币，交易行/邮件领取不计入）/按怪命中率/组队分块；战斗历史默认保存 72h，记录每场统计与技能书/超稀有/关注物品掉落时间线；可深度嵌入聊天栏右侧并自适应排版；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
 // @match        https://fishidle.com/*
 // @match        https://*.fishidle.com/*
 // @run-at       document-start
@@ -81,6 +81,23 @@
 //     ③ 记录本场技能书、T8 超稀有、关注物品的绝对时间与本场偏移时间；
 //     ④ 面板新增“战斗历史”分区，标题栏 📜 打开全量历史；
 //     ⑤ ⚙ 里可编辑关注物品（名称或 itemId），关注掉落会提示并进入历史。
+// 22) v5.6.1 区域名与命中率贴片修复：
+//     ① 战斗区域优先读当前游戏的 combatState.zoneName，再用 combatZones / 顶部区域标题兜底，
+//        不再一直显示“未知区域”；
+//     ② 游戏战斗单位 DOM 已改为 .combat-unit--ally / .combat-unit--enemy，命中率贴片改用新选择器，
+//        找不到队友卡片时退到战斗面板左上角；贴片提高层级并加背景，确保可见。
+// 23) v5.6.2 聊天栏停靠：⚙ 新增“固定到聊天栏右侧”，把悬浮面板固定到聊天栏右半边
+//     （.chat-messages 的右半区），随聊天栏尺寸/位置变化；关闭后恢复可拖动浮窗。
+// 24) v5.7.0 聊天栏深度嵌入（替换 v5.6.2 的覆盖式停靠）：
+//     ① 把 HUD 放进 .chat-panel 内新建的 .fi-chat-hud-host，聊天消息列缩到左半，HUD 占右半；
+//     ② 聊天输入框保持整行，位于 HUD 下方；顶部标签/置顶公告保持整行；
+//     ③ 随聊天栏缩放/切换自动重算位置；聊天栏重绘导致 host 丢失时自动补回；
+//     ④ 聊天栏不存在时暂时回到浮窗，出现后自动嵌入；关闭选项恢复原浮窗位置。
+// 25) v5.7.1 嵌入态自适应排版：
+//     ① 嵌入时启用紧凑字号/间距，不再沿用浮窗的宽松尺寸；
+//     ② 宽右半区把“概览/收益/药剂/命中率/历史”等分区改成两列，伤害表横跨整行；
+//     ③ 窄右半区退回单列，并隐藏承伤/回复两列，避免挤压；
+//     ④ 头部按钮、分区标题、表格行同步缩小，减少无效空白。
 (function () {
   "use strict";
   const RS = "\x1e";
@@ -702,7 +719,7 @@
       dropHookTimer = null;
     }
   }, 30000);
-  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.6.0 · messagepack 协议 · HUD 面板 · 战斗历史/掉落提示）", location.href);
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.7.1 · messagepack 协议 · HUD 面板 · 战斗历史/自适应聊天栏嵌入）", location.href);
   function emptyCombat(active) {
     return {
       active,
@@ -1609,7 +1626,11 @@
     scrapeMonsterNames();
   }
   function scrapeMonsterNames() {
-    document.querySelectorAll(".combat-side--enemies .combat-member-card strong[title]").forEach((el) => {
+    // v5.6.1：游戏战斗界面已改为 .combat-unit--enemy / .combat-unit-name
+    const nodes = document.querySelectorAll(
+      ".combat-unit--enemy .combat-unit-name, .combat-unit--enemy strong[title], .combat-side--enemies .combat-member-card strong[title]"
+    );
+    nodes.forEach((el) => {
       const name = String(el.getAttribute("title") || el.textContent || "").trim();
       if (name) rememberMonster(name);
     });
@@ -1649,7 +1670,8 @@
   }
   function hitRateLines() {
     scrapeMonsterNames();
-    return Object.keys(state.combat.hitMonsters).map((monsterName) => {
+    const names = Object.keys(state.combat.hitMonsters);
+    const lines = names.slice(0, 8).map((monsterName) => {
       const row = state.combat.hitStats[monsterName];
       const hits = row?.hits || 0;
       const misses = row?.misses || 0;
@@ -1657,6 +1679,16 @@
       const pct = n > 0 ? Math.round((hits / n) * 100) : 0;
       return `${first2(monsterName)}·${pct}%`;
     });
+    if (names.length > 8) lines.push(`…+${names.length - 8}`);
+    if (!lines.length) lines.push("命中率 —");
+    return lines;
+  }
+  function hitRateAnchor() {
+    const allies = [...document.querySelectorAll(".combat-unit--ally")];
+    if (allies.length) return allies[allies.length - 1];
+    const legacy = [...document.querySelectorAll(".combat-side--allies .combat-member-card")];
+    if (legacy.length) return legacy[legacy.length - 1];
+    return document.querySelector(".combat-active-panel") || document.querySelector(".combat-arena") || null;
   }
   function paintHitRatePanel() {
     if (!state.combat.active) {
@@ -1664,12 +1696,6 @@
       return;
     }
     injectStyle();
-    const cards = document.querySelectorAll(".combat-side--allies .combat-member-card");
-    const card = cards[cards.length - 1];
-    if (!card) {
-      document.getElementById("fi-hit-rate")?.remove();
-      return;
-    }
     let panel = document.getElementById("fi-hit-rate");
     if (!panel) {
       panel = document.createElement("div");
@@ -1684,9 +1710,20 @@
       line.textContent = text;
       panel.appendChild(line);
     });
-    const rect = card.getBoundingClientRect();
-    panel.style.left = `${Math.round(rect.right + 8)}px`;
-    panel.style.top = `${Math.round(rect.top)}px`;
+    const anchor = hitRateAnchor();
+    if (!anchor) {
+      panel.style.left = "8px";
+      panel.style.top = "8px";
+      return;
+    }
+    const rect = anchor.getBoundingClientRect();
+    const width = panel.getBoundingClientRect().width || 120;
+    let left = rect.right + 8;
+    if (left + width > window.innerWidth - 8) left = rect.left - width - 8;
+    if (left < 8) left = 8;
+    const top = Math.max(8, Math.min(window.innerHeight - 80, rect.top));
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
   }
   // v5.1.0：按游戏内战斗统计的口径取伤害。
   // 游戏对 hit 事件使用 effective = amount - overflow（或服务端直接给的 effective），
@@ -2927,12 +2964,16 @@
       .fi-repeat-btn:hover { color: #58a6ff; }
       #fi-hit-rate {
         position: fixed;
-        z-index: 40;
+        z-index: 2147483000;
         pointer-events: none;
         display: flex;
         flex-direction: column;
-        gap: 3px;
-        max-width: 9.5em;
+        gap: 2px;
+        max-width: 10.5em;
+        padding: 4px 7px;
+        border-radius: 6px;
+        background: rgba(8, 12, 18, .78);
+        border: 1px solid rgba(120, 160, 255, .24);
         font-size: 12px;
         font-weight: 700;
         line-height: 1.35;
@@ -2995,6 +3036,7 @@
     rareAlert: true, // v5.5.0：T8 超稀有掉落提示
     rareSound: false, // v5.5.0：超稀有提示音（默认关闭）
     watchAlert: true, // v5.6.0：重点关注物品提示
+    dockChat: false, // v5.7.0：深度嵌入聊天栏右侧（聊天消息左半，HUD 右半）
     hitRate: true,
     skillXph: true,
   };
@@ -3068,6 +3110,7 @@
     { key: "rareAlert", label: "T8 超稀有提示", desc: "掉落 T8 超稀有材料时弹出紫色浮层，并同步到面板/顶栏/画中画/标题" },
     { key: "rareSound", label: "T8 超稀有提示音", desc: "掉落 T8 超稀有材料时播放一声短提示音" },
     { key: "watchAlert", label: "关注物品提示", desc: "掉落重点关注物品时弹出青色浮层，并记录到战斗历史" },
+    { key: "dockChat", label: "嵌入聊天栏右侧", desc: "聊天消息缩到左半边，HUD 嵌入右半边；输入框保持整行，关闭后恢复浮窗" },
   ];
   let panelEl = null;
   let panelLastHtml = null;
@@ -3097,6 +3140,19 @@
   function getGameStore() {
     return getPiniaStore("game");
   }
+  function scrapeZoneName() {
+    // v5.6.1：游戏战斗顶部回合标题/区域 chip 作为最后兜底
+    const nodes = document.querySelectorAll(
+      ".combat-round-title, .zone-chip, .zone-chipbar .zone-chip, .zone-tree-leaf-name"
+    );
+    for (const el of nodes) {
+      const text = String(el.textContent || "").trim();
+      if (!text) continue;
+      const name = text.split("·")[0].trim();
+      if (name && name.length <= 30 && !/^Lv\.?\s*\d+$/i.test(name)) return name;
+    }
+    return "";
+  }
   function gameCombatSnapshot() {
     const g = getGameStore();
     if (!g) return null;
@@ -3106,8 +3162,19 @@
     const hp = Number(p?.currentHp ?? cs?.currentHp);
     const maxHp = Number(p?.maxHp ?? cs?.maxHp);
     const deadUntil = cs?.deadUntil ? new Date(cs.deadUntil).getTime() : 0;
-    const zoneId = cs?.zoneId ?? cs?.combatZoneId;
-    const zone = (g.combatZones || []).find((z) => z.id === zoneId);
+    const zoneId = pick(cs, "zoneId", "ZoneId", "combatZoneId", "CombatZoneId") ?? cs?.zone?.id;
+    const zone = zoneId != null
+      ? (g.combatZones || []).find(
+          (z) => String(pick(z, "id", "Id", "zoneId", "ZoneId")) === String(zoneId)
+        )
+      : null;
+    // 当前游戏的 combatState 自带 zoneName，优先使用，避免 combatZones 尚未加载时显示未知
+    const zoneName =
+      pick(cs, "zoneName", "ZoneName") ||
+      zone?.name ||
+      cs?.zone?.name ||
+      scrapeZoneName() ||
+      (zoneId != null ? `#${zoneId}` : "");
     const kills = Number(cs?.killCount);
     const gold = Number(g.gold);
     return {
@@ -3115,7 +3182,8 @@
       hp: Number.isFinite(hp) ? hp : null,
       maxHp: Number.isFinite(maxHp) ? maxHp : null,
       deadUntil: Number.isFinite(deadUntil) ? deadUntil : 0,
-      zoneName: zone?.name ?? (zoneId != null ? `#${zoneId}` : ""),
+      zoneName: String(zoneName || ""),
+      zoneId: zoneId ?? null,
       kills: Number.isFinite(kills) ? kills : null,
       connection: g.connectionStatus ?? "",
       gold: Number.isFinite(gold) ? gold : null,
@@ -3155,7 +3223,7 @@
           return `<div class="fi-p-tr${r.self ? " fi-p-tr-self" : ""}" data-player="${escHtml(r.id)}">${cells}</div>`;
         })
         .join("");
-      return `<div class="fi-p-sec">${title}<div class="fi-p-table"><div class="fi-p-tr fi-p-th">${head}</div>${rows}</div></div>`;
+      return `<div class="fi-p-sec fi-p-sec--table">${title}<div class="fi-p-table"><div class="fi-p-tr fi-p-th">${head}</div>${rows}</div></div>`;
     }
     return `<div class="fi-p-sec">${title}${s.rows
       .map((r) => (r.sub ? `<div class="fi-p-sub">${escHtml(r.sub)}</div>` : panelRow(r.label, r.value, r)))
@@ -3943,6 +4011,112 @@
         overflow: hidden;
         touch-action: none;
       }
+      .chat-panel.fi-hud-split { position: relative; overflow: hidden; }
+      .chat-panel.fi-hud-split > .chat-messages {
+        width: 50%;
+        box-sizing: border-box;
+        min-height: 0;
+      }
+      .chat-panel.fi-hud-split > .chat-reply-preview {
+        width: 50%;
+        box-sizing: border-box;
+      }
+      .chat-panel.fi-hud-split > .chat-scroll-to-bottom {
+        right: calc(50% + 1rem);
+      }
+      .chat-panel.fi-hud-split.is-collapsed > .fi-chat-hud-host { display: none; }
+      .fi-chat-hud-host {
+        position: absolute;
+        right: 0;
+        width: 50%;
+        z-index: 3;
+        display: flex;
+        min-width: 0;
+        overflow: hidden;
+        border-left: 1px solid var(--divider, rgba(120, 160, 255, .2));
+        background: var(--ui-bg, #0f1420);
+      }
+      #fi-combat-panel.fi-embedded-chat {
+        position: relative;
+        inset: auto;
+        width: 100%;
+        height: 100%;
+        min-width: 0;
+        max-width: none;
+        max-height: none;
+        border: 0;
+        border-radius: 0;
+        box-shadow: none;
+        backdrop-filter: none;
+        touch-action: auto;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-inner {
+        height: 100%;
+        max-height: 100%;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-head {
+        cursor: default;
+        gap: 4px;
+        padding: 4px 7px;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-title { font-size: 11px; letter-spacing: .2px; }
+      #fi-combat-panel.fi-embedded-chat .fi-p-status { font-size: 9px; }
+      #fi-combat-panel.fi-embedded-chat .fi-p-btn { padding: 0 2px; font-size: 12px; }
+      #fi-combat-panel.fi-embedded-chat .fi-p-body {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        align-content: start;
+        gap: 0 10px;
+        padding: 4px 7px 7px;
+      }
+      #fi-combat-panel.fi-embedded-chat.fi-embed-wide .fi-p-body {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-sec { min-width: 0; }
+      #fi-combat-panel.fi-embedded-chat .fi-p-sec--table {
+        grid-column: 1 / -1;
+        order: -1;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-body > .fi-p-alert,
+      #fi-combat-panel.fi-embedded-chat .fi-p-body > .fi-p-empty {
+        grid-column: 1 / -1;
+        order: -2;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-sec-title {
+        margin: 4px 0 1px;
+        font-size: 9px;
+        letter-spacing: .5px;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-sec-title:first-child { margin-top: 0; }
+      #fi-combat-panel.fi-embedded-chat .fi-p-row {
+        gap: 5px;
+        font-size: 10.5px;
+        line-height: 1.35;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-label { max-width: 56%; }
+      #fi-combat-panel.fi-embedded-chat .fi-p-table { gap: 1px; }
+      #fi-combat-panel.fi-embedded-chat .fi-p-tr {
+        grid-template-columns: minmax(42px, 1.25fr) repeat(5, minmax(0, 1fr));
+        gap: 3px;
+        min-width: 0;
+        font-size: 10px;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-th { font-size: 8px; }
+      #fi-combat-panel.fi-embed-narrow .fi-p-td[data-col="taken"],
+      #fi-combat-panel.fi-embed-narrow .fi-p-td[data-col="heal"] { display: none; }
+      #fi-combat-panel.fi-embed-narrow .fi-p-tr {
+        grid-template-columns: minmax(38px, 1.3fr) repeat(3, minmax(0, 1fr));
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-sub {
+        margin: 3px 0 1px;
+        padding-top: 2px;
+        font-size: 9px;
+      }
+      #fi-combat-panel.fi-embedded-chat .fi-p-alert {
+        margin: 1px 0 3px;
+        padding: 4px 7px;
+        font-size: 10.5px;
+      }
       #fi-combat-panel .fi-p-inner {
         display: flex;
         flex-direction: column;
@@ -4143,6 +4317,92 @@
     `;
     (document.head || document.documentElement).appendChild(css);
   }
+  function loadPanelPos() {
+    try {
+      const raw = localStorage.getItem(PANEL_POS_KEY);
+      const pos = raw ? JSON.parse(raw) : null;
+      if (pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))) {
+        return { x: Number(pos.x), y: Number(pos.y) };
+      }
+    } catch (_) {}
+    return null;
+  }
+  function getChatPanel() {
+    return document.querySelector(".chat-container .chat-panel") || document.querySelector(".chat-panel");
+  }
+  function ensureChatHost(chatPanel) {
+    let host = [...chatPanel.children].find((el) => el.classList?.contains("fi-chat-hud-host"));
+    if (!host) {
+      host = document.createElement("div");
+      host.className = "fi-chat-hud-host";
+      chatPanel.appendChild(host);
+    }
+    chatPanel.classList.add("fi-hud-split");
+    return host;
+  }
+  function clearPanelInlinePosition() {
+    if (!panelEl) return;
+    ["left", "top", "right", "width", "height", "maxWidth", "maxHeight", "transform"].forEach((key) => {
+      panelEl.style[key] = "";
+    });
+  }
+  function detachChatHud() {
+    const embedded = panelEl?.classList.contains("fi-embedded-chat");
+    const inHost = panelEl?.parentElement?.classList?.contains("fi-chat-hud-host");
+    if (embedded || inHost) {
+      panelEl.classList.remove("fi-embedded-chat", "fi-embed-wide", "fi-embed-narrow");
+      if (panelEl.parentElement) document.body.appendChild(panelEl);
+      clearPanelInlinePosition();
+      applyPanelPos(loadPanelPos());
+    }
+    document.querySelectorAll(".fi-chat-hud-host").forEach((host) => host.remove());
+    document.querySelectorAll(".chat-panel.fi-hud-split").forEach((panel) => panel.classList.remove("fi-hud-split"));
+  }
+  function applyChatDock() {
+    if (!panelEl) return;
+    if (!HUD_MODULES.dockChat) {
+      detachChatHud();
+      return;
+    }
+    const chatPanel = getChatPanel();
+    if (!chatPanel) {
+      // 聊天栏暂时不存在：先回到浮窗，聊天栏出现后自动再次嵌入
+      detachChatHud();
+      return;
+    }
+    const host = ensureChatHost(chatPanel);
+    if (panelEl.parentElement !== host) host.appendChild(panelEl);
+    panelEl.classList.add("fi-embedded-chat");
+    clearPanelInlinePosition();
+    const messages = chatPanel.querySelector(".chat-messages");
+    if (!messages || chatPanel.classList.contains("is-collapsed")) {
+      host.style.display = "none";
+      return;
+    }
+    const chatRect = chatPanel.getBoundingClientRect();
+    const messageRect = messages.getBoundingClientRect();
+    if (!messageRect || messageRect.height < 80) {
+      host.style.display = "none";
+      return;
+    }
+    const inputRow = chatPanel.querySelector(".chat-input-row");
+    const replyPreview = chatPanel.querySelector(".chat-reply-preview");
+    const bottoms = [];
+    const inputRect = inputRow?.getBoundingClientRect();
+    if (inputRect && inputRect.height > 0) bottoms.push(inputRect.top);
+    const replyRect = replyPreview?.getBoundingClientRect();
+    if (replyRect && replyRect.height > 0) bottoms.push(replyRect.top);
+    const bottomTop = bottoms.length ? Math.min(...bottoms) : chatRect.bottom;
+    const top = Math.max(0, Math.round(messageRect.top - chatRect.top));
+    const height = Math.max(40, Math.round(bottomTop - messageRect.top));
+    host.style.display = "flex";
+    host.style.top = `${top}px`;
+    host.style.height = `${height}px`;
+    host.style.bottom = "auto";
+    const hostWidth = host.getBoundingClientRect().width || messageRect.width / 2;
+    panelEl.classList.toggle("fi-embed-wide", hostWidth >= 500);
+    panelEl.classList.toggle("fi-embed-narrow", hostWidth < 380);
+  }
   function applyPanelPos(pos) {
     if (!panelEl) return;
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) {
@@ -4167,7 +4427,7 @@
     let ox = 0;
     let oy = 0;
     head.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("button")) return;
+      if (panelEl.classList.contains("fi-embedded-chat") || e.button !== 0 || e.target.closest("button")) return;
       const rect = panelEl.getBoundingClientRect();
       dragging = true;
       ox = e.clientX - rect.left;
@@ -4225,7 +4485,11 @@
   }
   function ensurePanel() {
     if (!HUD_MODULES.panel) return null;
-    if (panelEl?.isConnected) return panelEl;
+    if (panelEl) {
+      // 深度嵌入时聊天栏重绘可能把 host 一起移除；保留原面板，下一轮 applyChatDock 再挂回去
+      if (!panelEl.isConnected && document.body) document.body.appendChild(panelEl);
+      return panelEl;
+    }
     if (!document.body) return null;
     injectPanelStyle();
     panelEl = document.createElement("div");
@@ -4300,6 +4564,7 @@
     });
     bindPanelDrag();
     applyPanelCollapsed();
+    applyChatDock();
     syncKeepAliveUi();
     syncPipBtn();
     return panelEl;
@@ -4530,6 +4795,8 @@
     panelEl = null;
     panelLastHtml = null;
     panelLastStatus = null;
+    document.querySelectorAll(".fi-chat-hud-host").forEach((host) => host.remove());
+    document.querySelectorAll(".chat-panel.fi-hud-split").forEach((panel) => panel.classList.remove("fi-hud-split"));
   }
   function hideLegacyHud() {
     const hud = document.getElementById("fi-combat-hud");
@@ -5047,6 +5314,7 @@
     syncModuleCheckboxes();
     if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel();
     if (HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) paintBookToast(); // 重新打开提示时立即恢复浮层，不等 700ms 轮询
+    applyChatDock();
   }
   function setPanelModule(key, on) {
     if (!(key in HUD_MODULES)) return;
@@ -5069,6 +5337,10 @@
   });
   window.addEventListener("resize", () => {
     if (!panelEl) return;
+    if (HUD_MODULES.dockChat) {
+      applyChatDock();
+      return;
+    }
     const rect = panelEl.getBoundingClientRect();
     applyPanelPos({ x: rect.left, y: rect.top });
   });
@@ -5094,5 +5366,6 @@
     paintRepeatButtons();
     paintBookToast(); // v5.4.0：技能书浮层到期自动移除
     updateCombatPanel(); // v5.0.0：HUD 面板
+    applyChatDock(); // v5.6.2：聊天栏尺寸/位置变化时跟随
   }, 700);
 })();
