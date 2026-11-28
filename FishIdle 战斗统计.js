@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 战斗统计
 // @namespace    fishidle-market-tracker
-// @version      5.5.1
-// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币/按怪命中率/组队分块；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
+// @version      5.6.0
+// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币（只统计战斗掉落金币，交易行/邮件领取不计入）/按怪命中率/组队分块；战斗历史默认保存 72h，记录每场统计与技能书/超稀有/关注物品掉落时间线；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
 // @match        https://fishidle.com/*
 // @match        https://*.fishidle.com/*
 // @run-at       document-start
@@ -70,6 +70,17 @@
 //     颜色改为紫色，并在面板新增“T8 超稀有”分区；开关放在 ⚙ 里（提示/提示音/分区）。
 // 18) v5.5.1 名称显示：技能书/T8 超稀有的面板明细按掉落者累计并显示队友名字；
 //     伤害与队伍表里的自己改用角色名，取不到名字时才退回“自己”。
+// 19) v5.5.2 分均金币修正：本场金币/分均金币改为只累加 CombatPersonalProgress.events 里的
+//     type:"gold" 战斗事件（与游戏战斗统计同源）；CurrencyUpdated 只维护“累计金币”。
+//     交易行领取、邮件领取、任务奖励、出售物品、炼金转化等外部金币不再计入战斗收益。
+// 20) v5.5.3 部分场景 gold 事件只在 CombatTick 里，v5.5.2 只读 PersonalProgress 会导致本场金币恒为 0；
+//     现在两个通道都读 gold 事件，并共享去重，同一笔金币不会重复计数。
+// 21) v5.6.0 战斗历史：
+//     ① 停止/结束战斗后延迟 0.8s 归档一场记录，默认保留 72h，可改 24h/7天/30天；
+//     ② 每场记录时间、区域、时长、结束原因、自己/队友统计和战斗金币；
+//     ③ 记录本场技能书、T8 超稀有、关注物品的绝对时间与本场偏移时间；
+//     ④ 面板新增“战斗历史”分区，标题栏 📜 打开全量历史；
+//     ⑤ ⚙ 里可编辑关注物品（名称或 itemId），关注掉落会提示并进入历史。
 (function () {
   "use strict";
   const RS = "\x1e";
@@ -530,6 +541,110 @@
     if (type === 7) return { type: 7, error: raw[1], allowReconnect: raw[2] };
     return { type };
   }
+  // ============ v5.6.0 战斗历史（默认保留 72h） ============
+  const HISTORY_LS = "fi-combat-history-v1";
+  const HISTORY_VERSION = 1;
+  const HISTORY_DEFAULT_HOURS = 72;
+  const HISTORY_MAX_RECORDS = 2000;
+  const HISTORY_MAX_DROPS = 300;
+  const HISTORY_MAX_TIMELINE = 500;
+  const HISTORY_RETENTION_OPTIONS = [24, 72, 168, 720];
+  const historyState = {
+    version: HISTORY_VERSION,
+    retentionHours: HISTORY_DEFAULT_HOURS,
+    watch: [],
+    records: [],
+  };
+  function normalizeWatchEntry(row) {
+    if (!row || typeof row !== "object") return null;
+    const itemId = Number(row.itemId);
+    const name = String(row.name || "").trim();
+    if (!Number.isFinite(itemId) && !name) return null;
+    return {
+      itemId: Number.isFinite(itemId) && itemId > 0 ? itemId : null,
+      name: name || (Number.isFinite(itemId) ? `#${itemId}` : ""),
+    };
+  }
+  function normalizeHistoryRecord(row) {
+    if (!row || typeof row !== "object") return null;
+    const startedAt = Number(row.startedAt);
+    const endedAt = Number(row.endedAt);
+    if (!Number.isFinite(startedAt) || !Number.isFinite(endedAt) || endedAt <= 0) return null;
+    return {
+      ...row,
+      id: String(row.id || `${startedAt}-${endedAt}`),
+      startedAt,
+      endedAt,
+      durationSec: Number(row.durationSec) || Math.max(1, (endedAt - startedAt) / 1000),
+      reason: String(row.reason || "未知"),
+      zoneName: String(row.zoneName || ""),
+      selfName: String(row.selfName || ""),
+      kills: Number(row.kills) || 0,
+      xp: Number(row.xp) || 0,
+      gold: Number(row.gold) || 0,
+      fighters: Array.isArray(row.fighters) ? row.fighters.slice(0, 20) : [],
+      drops: Array.isArray(row.drops) ? row.drops.slice(-HISTORY_MAX_DROPS) : [],
+      watchCounts: Array.isArray(row.watchCounts) ? row.watchCounts.slice(0, 40) : [],
+    };
+  }
+  function historyRetentionMs() {
+    const hours = Number(historyState.retentionHours) || HISTORY_DEFAULT_HOURS;
+    return Math.max(1, hours) * 3600 * 1000;
+  }
+  function pruneHistory(now, persist = true) {
+    const before = historyState.records.length;
+    const cutoff = now - historyRetentionMs();
+    const records = historyState.records
+      .filter((r) => r && Number.isFinite(Number(r.endedAt)) && Number(r.endedAt) >= cutoff)
+      .sort((a, b) => Number(a.endedAt) - Number(b.endedAt));
+    if (records.length > HISTORY_MAX_RECORDS) records.splice(0, records.length - HISTORY_MAX_RECORDS);
+    historyState.records = records;
+    if (persist && records.length !== before) saveHistory();
+  }
+  function saveHistory() {
+    try {
+      localStorage.setItem(HISTORY_LS, JSON.stringify(historyState));
+      return true;
+    } catch (_) {
+      // 配额不足时丢弃最旧记录再试，避免历史把整个 localStorage 占满
+      while (historyState.records.length > 1) {
+        historyState.records.splice(0, Math.max(1, Math.ceil(historyState.records.length * 0.1)));
+        try {
+          localStorage.setItem(HISTORY_LS, JSON.stringify(historyState));
+          return true;
+        } catch (_) {}
+      }
+      return false;
+    }
+  }
+  function loadHistory() {
+    let parsed = null;
+    try {
+      const raw = localStorage.getItem(HISTORY_LS);
+      if (raw) parsed = JSON.parse(raw);
+    } catch (_) {
+      parsed = null;
+    }
+    if (!parsed || typeof parsed !== "object") return;
+    const hours = Number(parsed.retentionHours);
+    historyState.retentionHours = HISTORY_RETENTION_OPTIONS.includes(hours) ? hours : HISTORY_DEFAULT_HOURS;
+    historyState.watch = Array.isArray(parsed.watch)
+      ? parsed.watch.map(normalizeWatchEntry).filter(Boolean).slice(0, 50)
+      : [];
+    historyState.records = Array.isArray(parsed.records)
+      ? parsed.records.map(normalizeHistoryRecord).filter(Boolean)
+      : [];
+    pruneHistory(Date.now(), true);
+  }
+  function watchEntryMatches(itemId, displayName) {
+    const id = Number(itemId);
+    const name = String(displayName || "").trim();
+    return historyState.watch.some((w) => {
+      if (w.itemId != null && Number.isFinite(id)) return Number(w.itemId) === id;
+      return !!(w.name && name && w.name === name);
+    });
+  }
+  loadHistory();
   const state = {
     ws: null,
     hudPos: loadHudPos(),
@@ -587,7 +702,7 @@
       dropHookTimer = null;
     }
   }, 30000);
-  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.5.1 · messagepack 协议 · HUD 面板 · 技能书/超稀有提示）", location.href);
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.6.0 · messagepack 协议 · HUD 面板 · 战斗历史/掉落提示）", location.href);
   function emptyCombat(active) {
     return {
       active,
@@ -596,9 +711,14 @@
       dealt: 0,
       taken: 0,
       healed: 0,
-      gold: 0,
-      startGold: 0,       // 战斗开始时的总金币
-      currentGold: 0,     // 当前总金币
+      gold: 0,            // v5.5.2：只累加本场战斗的 type:"gold" 事件，不再用总金币差
+      goldSeen: new Map(), // 战斗 gold 事件去重
+      timeline: [],        // v5.6.0：本场技能书/超稀有/关注物品掉落时间线
+      timelineTruncated: false,
+      watchRecent: [],     // 关注物品 12 秒提示
+      watchSeen: new Map(),
+      zoneName: "",
+      kills: 0,
       deaths: 0,
       lastDeathAt: 0,
       xp: 0,
@@ -828,16 +948,44 @@
     if (!arg || arg.currencyType !== "Gold") return;
     const amount = Number(arg.amount);
     if (!Number.isFinite(amount)) return;
-    state.combat.currentGold = amount;
-    state.lastGold = amount; // v4.2.0 全职业：任何时刻都记住总金币
-    // 如果战斗刚开始，还没有记录起始金币，就立刻记录
-    if (state.combat.active && !state.combat.startGold) {
-      state.combat.startGold = amount;
+    // v5.5.2：这里只维护“累计金币”。本场金币/分均金币改由战斗 gold 事件累加，
+    // 交易行、邮件、任务奖励等外部金币不会再污染战斗收益。
+    state.lastGold = amount;
+    if (state.combat.active) renderCombatHud();
+  }
+  function claimGoldEvent(entry, idx, amount, targetId) {
+    const now = Date.now();
+    const seen = state.combat.goldSeen;
+    if (!(seen instanceof Map)) state.combat.goldSeen = new Map();
+    const map = state.combat.goldSeen;
+    const stamp = pick(
+      entry,
+      "id", "Id", "lootId", "LootId", "eventId", "EventId",
+      "timestamp", "Timestamp"
+    );
+    // 同一笔 gold 可能同时出现在 PersonalProgress 和 CombatTick；不把 seq/idx 放进 key，
+    // 让两路共享去重键，避免重复计数。
+    const key = stamp != null ? `${stamp}|${amount}|${targetId ?? ""}` : `${amount}|${targetId ?? ""}`;
+    const prev = map.get(key);
+    // 有稳定事件 id/时间戳时窗口长一些；没有时只防瞬时重复帧，避免把两次相同的战斗金币误杀
+    const ttl = stamp != null ? 5000 : 600;
+    if (prev && now - prev < ttl) return false;
+    map.set(key, now);
+    if (map.size > 200) {
+      for (const [k, at] of map) if (now - at > 10000) map.delete(k);
     }
-    // 本场金币 = 当前总金币 - 起始总金币（这是个人本场收益）
-    if (state.combat.startGold) {
-      state.combat.gold = Math.max(0, state.combat.currentGold - state.combat.startGold);
-    }
+    return true;
+  }
+  function ingestGoldEvent(entry, idx) {
+    if (!entry || typeof entry !== "object") return;
+    const type = String(pick(entry, "type", "Type") || "").toLowerCase();
+    if (type !== "gold") return;
+    const target = pick(entry, "target", "Target");
+    if (kindOf(target) === "player" && !isSelfActor(target)) return;
+    const amount = Number(pick(entry, "amount", "Amount"));
+    if (!(amount > 0)) return;
+    if (!claimGoldEvent(entry, idx, amount, actorId(target))) return;
+    state.combat.gold += amount;
     if (state.combat.active) renderCombatHud();
   }
   function handleIncoming(msg) {
@@ -851,6 +999,8 @@
         const events = Array.isArray(arg.events) ? arg.events : Array.isArray(arg.Events) ? arg.Events : [];
         // v5.4.0：即使战斗已结束，最后一帧的 loot 事件也要处理（技能书提示）
         events.forEach(ingestLootEvent);
+        // v5.5.2：本场金币只累加战斗 gold 事件（与游戏战斗统计同源）
+        events.forEach((entry, idx) => ingestGoldEvent(entry, idx));
         if (state.combat.active) events.forEach(ingestEvent);
       }
       const skills = Array.isArray(arg) ? arg : skillRowsFrom(arg);
@@ -893,13 +1043,14 @@
     }
     // v4.2.0 全职业：EncounterEnded 也作为战斗结束信号，避免个别职业/场景收不到 CombatEnded
     if (msg.target === "CombatEnded" || msg.target === "EncounterEnded") {
-      stopCombatMeter();
+      const reason = pick(arg, "reason", "Reason", "endReason", "EndReason") || "战斗结束";
+      stopCombatMeter(String(reason));
       return;
     }
     if (msg.target === "CombatPotionSlotsUpdated") {
       ingestPotionSlotsArg(arg);
       if (state.combat.active) renderCombatHud();
-      if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+      if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel();
       return;
     }
     if (msg.target === "ChatHistory") {
@@ -931,7 +1082,7 @@
   }
   function handleOutgoing(msg) {
     if (!msg || msg.type !== 1) return;
-    if (msg.target === "StopCombat" || msg.target === "CancelPartyCombat") stopCombatMeter();
+    if (msg.target === "StopCombat" || msg.target === "CancelPartyCombat") stopCombatMeter("手动停止");
   }
   function attachSocket(ws) {
     if (!ws || (wrapped && wrapped.has(ws))) return;
@@ -1010,11 +1161,9 @@
       renderCombatHud();
       return;
     }
+    if (pendingHistoryRecord) flushHistoryRecord();
     state.combat = emptyCombat(true);
     state.combat.resetAt = Date.now(); // v5.1.0：本轮统计起点，避免游戏 combatState 尚未刷新时用旧 startedAt 算秒伤
-    // v4.2.0 全职业：用最近一次已知总金币作为本场基准，避免战斗内迟迟不来 CurrencyUpdated 时“分均金币”恒为 0
-    state.combat.startGold = state.lastGold || 0;
-    state.combat.currentGold = state.lastGold || 0;
     state.potions.watch = {};
     resetBookSession(); // v5.4.0：新一场技能书计数从 0 开始
     resetRareSession(); // v5.5.0：新一场超稀有计数从 0 开始
@@ -1025,7 +1174,126 @@
     renderCombatHud();
     updateCombatPanel(); // v5.0.0：HUD 面板立即进入战斗态
   }
-  function stopCombatMeter() {
+  let pendingHistoryRecord = null;
+  let pendingHistoryTimer = null;
+  let historySeq = 0;
+  function buildHistoryDrops(startedAt) {
+    const timeline = Array.isArray(state.combat.timeline) ? state.combat.timeline : [];
+    const normalized = timeline.map((d) => ({
+      at: Number(d.at) || Date.now(),
+      offsetSec: Math.max(0, Math.round(((Number(d.at) || Date.now()) - startedAt) / 1000)),
+      kind: d.kind || "item",
+      itemId: Number(d.itemId) || 0,
+      name: String(d.name || `#${d.itemId || "?"}`),
+      qty: Math.max(1, Number(d.qty) || 1),
+      ownerId: d.ownerId || "",
+      ownerName: d.ownerName || "",
+      self: d.self !== false,
+      watch: !!d.watch,
+    }));
+    const watchMap = new Map();
+    normalized.forEach((d) => {
+      if (!d.watch) return;
+      const key = `${d.itemId}|${d.name}`;
+      const cur = watchMap.get(key) || { itemId: d.itemId, name: d.name, qty: 0 };
+      cur.qty += d.qty;
+      watchMap.set(key, cur);
+    });
+    const drops = normalized.slice(-HISTORY_MAX_DROPS);
+    return {
+      drops,
+      watchCounts: [...watchMap.values()].sort((a, b) => b.qty - a.qty).slice(0, 40),
+      truncated: !!state.combat.timelineTruncated || timeline.length > HISTORY_MAX_DROPS,
+    };
+  }
+  function buildHistoryRecord(reason, startedAt, endedAt, durationSec) {
+    const snap = gameCombatSnapshot();
+    const selfId = String(characterId() || "");
+    const fighters = fighterList().map((f) => {
+      const isSelf = String(f.id) === selfId;
+      const dealt = Number(f.dealt) || 0;
+      const taken = Number(f.taken) || 0;
+      const healed = Number(f.healed) || 0;
+      return {
+        id: String(f.id),
+        name: isSelf ? f.name || selfDisplayName() || "自己" : f.name || `#${f.id}`,
+        type: f.type || "",
+        self: isSelf,
+        dealt,
+        taken,
+        healed,
+        deaths: Number(f.deaths) || 0,
+        dps: durationSec > 0 ? dealt / durationSec : 0,
+        takenPerSec: durationSec > 0 ? taken / durationSec : 0,
+        healPerSec: durationSec > 0 ? healed / durationSec : 0,
+      };
+    });
+    const self = fighters.find((f) => f.self) || null;
+    const dropsData = buildHistoryDrops(startedAt);
+    const meaningful =
+      durationSec >= 3 ||
+      !!self && (self.dealt > 0 || self.taken > 0 || self.healed > 0) ||
+      (Number(state.combat.gold) || 0) > 0 ||
+      (Number(state.combat.xp) || 0) > 0 ||
+      (Number(snap?.kills) || 0) > 0 ||
+      dropsData.drops.length > 0;
+    if (!meaningful) return null;
+    return {
+      id: `${startedAt}-${endedAt}-${++historySeq}`,
+      startedAt,
+      endedAt,
+      durationSec,
+      reason: String(reason || "战斗结束"),
+      zoneName: String(snap?.zoneName || state.combat.zoneName || ""),
+      selfName: self?.name || selfDisplayName() || "自己",
+      kills: Number(snap?.kills ?? state.combat.kills) || 0,
+      xp: Number(state.combat.xp) || 0,
+      gold: Number(state.combat.gold) || 0,
+      fighters,
+      drops: dropsData.drops,
+      watchCounts: dropsData.watchCounts,
+      dropsTruncated: dropsData.truncated || undefined,
+    };
+  }
+  function flushHistoryRecord() {
+    if (pendingHistoryTimer) {
+      clearTimeout(pendingHistoryTimer);
+      pendingHistoryTimer = null;
+    }
+    if (!pendingHistoryRecord) return;
+    const record = pendingHistoryRecord;
+    pendingHistoryRecord = null;
+    // 延迟窗口内可能还有最后一两帧掉落，重新取时间线
+    const data = buildHistoryDrops(record.startedAt);
+    record.drops = data.drops;
+    record.watchCounts = data.watchCounts;
+    if (data.truncated) record.dropsTruncated = true;
+    historyState.records.push(record);
+    pruneHistory(Date.now(), false);
+    saveHistory();
+    refreshHistoryUi();
+  }
+  function queueHistoryArchive(reason) {
+    if (pendingHistoryRecord) flushHistoryRecord();
+    const endedAt = state.combat.endedAt || Date.now();
+    const startedAt = state.combat.resetAt || state.combat.startedAt || endedAt;
+    const durationSec = Math.max(
+      1,
+      Number(state.combat.endedElapsed) || (endedAt - startedAt) / 1000
+    );
+    const record = buildHistoryRecord(reason, startedAt, endedAt, durationSec);
+    if (!record) return;
+    pendingHistoryRecord = record;
+    pendingHistoryTimer = setTimeout(flushHistoryRecord, 800);
+  }
+  function refreshHistoryUi() {
+    paintBookToast();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) {
+      updateCombatPanel();
+    }
+    if (document.getElementById("fi-combat-history-overlay")) renderHistoryOverlay();
+  }
+  function stopCombatMeter(reason) {
     if (!state.combat.active) return;
     const endedAt = Date.now();
     const snap = gameCombatSnapshot();
@@ -1037,11 +1305,12 @@
         : null;
     state.combat.active = false;
     state.combat.endedAt = endedAt; // v5.0.0：记录结束时间，HUD 面板展示“上一场”
+    queueHistoryArchive(reason);
     const hud = document.getElementById("fi-combat-hud");
     if (hud) paintIdleHud(hud);
     document.getElementById("fi-hit-rate")?.remove();
     document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel();
   }
   function resetCombatMeter(e) {
     e?.preventDefault();
@@ -1051,10 +1320,6 @@
     const prevOrder = state.combat.order.slice();
     state.combat = emptyCombat(true);
     state.combat.resetAt = Date.now();
-    // v4.2.0 全职业：重置后同样以最近一次总金币作为新基准
-    state.combat.startGold = state.lastGold || 0;
-    state.combat.currentGold = state.lastGold || 0;
-    state.combat.gold = 0;
     resetBookSession(); // v5.4.0：重置统计同时清空本场技能书计数
     resetRareSession(); // v5.5.0：重置统计同时清空本场超稀有计数
     prevOrder.forEach((id) => ensureFighter(id, prevFighters[id]?.name, prevFighters[id]?.type));
@@ -1064,7 +1329,7 @@
       w.calcAt = 0;
     });
     renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel(); // v5.0.0：重置后 HUD 立即刷新
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel(); // v5.0.0：重置后 HUD 立即刷新
   }
   function characterId() {
     const url = state.ws?.url || "";
@@ -1178,7 +1443,7 @@
       if (!res.ok) return;
       ingestPotionSlotsArg(await res.json());
       if (state.combat.active) renderCombatHud();
-      if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+      if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel();
     } catch (_) {}
   }
   function potionEta(slot) {
@@ -1616,6 +1881,7 @@
         const id = Number(it.itemId);
         if (!Number.isFinite(id)) return;
         const info = {
+          itemId: id,
           name: it.name || `#${id}`,
           tier: it.tier ?? null,
           quality: it.quality ?? null,
@@ -1631,10 +1897,11 @@
       if (itemCatalog.size) {
         enrichBookRecords();
         enrichRareRecords();
+        if (resolveWatchItems()) renderLayoutConfigs();
         const toast = document.getElementById("fi-book-toast");
         if (toast) toast.dataset.sig = ""; // 名称更新后强制重画
         paintBookToast();
-        if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+        if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel();
       }
     } catch (_) {
       bookCatalogState = "failed";
@@ -1728,6 +1995,63 @@
     }
     return true;
   }
+  function pushTimeline(entry) {
+    const list = state.combat.timeline;
+    list.push(entry);
+    if (list.length > HISTORY_MAX_TIMELINE) {
+      list.splice(0, list.length - HISTORY_MAX_TIMELINE);
+      state.combat.timelineTruncated = true;
+    }
+  }
+  function isWatchedItem(itemId, name) {
+    return watchEntryMatches(itemId, itemDisplayName(itemId, name));
+  }
+  function claimWatchDrop(itemId, qty, owner) {
+    const now = Date.now();
+    const map = state.combat.watchSeen instanceof Map ? state.combat.watchSeen : new Map();
+    state.combat.watchSeen = map;
+    const key = `${owner?.id || ""}|${itemId}|${qty}`;
+    const prev = map.get(key);
+    if (prev && now - prev < 2000) return false;
+    map.set(key, now);
+    if (map.size > 200) {
+      for (const [k, at] of map) if (now - at > 10000) map.delete(k);
+    }
+    return true;
+  }
+  function noteWatchDrop(drop) {
+    const itemId = Number(drop?.itemId);
+    if (!Number.isFinite(itemId)) return false;
+    const qty = Math.max(1, Math.min(9999, Math.floor(Number(drop.qty) || 1)));
+    const owner = drop.owner || { id: characterId() || "", self: true, name: "" };
+    if (!claimWatchDrop(itemId, qty, owner)) return false;
+    const now = Date.now();
+    const isSelf = owner.self !== false;
+    const ownerName = isSelf ? "" : owner.name || "队友";
+    const name = itemDisplayName(itemId, drop.name);
+    const rec = {
+      at: now,
+      itemId,
+      qty,
+      name,
+      ownerId: owner.id || "",
+      ownerName,
+      self: isSelf,
+    };
+    state.combat.watchRecent.unshift(rec);
+    if (state.combat.watchRecent.length > 20) state.combat.watchRecent.length = 20;
+    pushTimeline({ ...rec, kind: "item", watch: true });
+    console.log(`[FishIdle战斗] 关注物品：${isSelf ? "" : ownerName + " "}${name} ×${qty}`);
+    if (HUD_MODULES.watchAlert) {
+      paintBookToast();
+      if (HUD_MODULES.legacyBar) renderCombatHud();
+      if (
+        HUD_MODULES.panel || HUD_MODULES.deathAlert ||
+        HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert
+      ) updateCombatPanel();
+    }
+    return true;
+  }
   function ingestLootEvent(entry) {
     if (!entry || typeof entry !== "object") return;
     const type = String(pick(entry, "type", "Type") || "").toLowerCase();
@@ -1744,24 +2068,32 @@
         1,
         Math.min(9999, Math.floor(Number(pick(item, "quantity", "Quantity") ?? 1)) || 1)
       );
-      const book = skillBookOfItem(itemId, pick(item, "name", "Name"));
+      const rawName = pick(item, "name", "Name");
+      const displayName = itemDisplayName(itemId, rawName);
+      const watched = isWatchedItem(itemId, displayName);
+      const book = skillBookOfItem(itemId, rawName);
       if (book) {
         if (!claimLootDrop(entry, idx, itemId, qty, owner)) return;
-        noteSkillBookDrop(book, qty, owner);
+        noteSkillBookDrop(book, qty, owner, watched);
         return;
       }
       if (isT8RareItem(itemId)) {
         noteRareDrop({
           itemId,
           qty,
-          name: itemDisplayName(itemId, pick(item, "name", "Name")),
+          name: displayName,
           tier: 8,
           owner,
+          watch: watched,
         });
+        return;
+      }
+      if (watched) {
+        noteWatchDrop({ itemId, qty, name: displayName, owner });
       }
     });
   }
-  function noteSkillBookDrop(book, qty, owner) {
+  function noteSkillBookDrop(book, qty, owner, watch) {
     const now = Date.now();
     const s = state.books;
     const isSelf = owner?.self !== false;
@@ -1796,16 +2128,31 @@
       ownerId: owner?.id || "",
       ownerName,
       self: isSelf,
+      watch: !!watch,
     });
     if (s.recent.length > 20) s.recent.length = 20;
+    pushTimeline({
+      at: now,
+      kind: "book",
+      itemId: book.itemId,
+      name: book.name,
+      qty,
+      ownerId: owner?.id || "",
+      ownerName,
+      self: isSelf,
+      watch: !!watch,
+    });
     console.log(
       `[FishIdle战斗] ${isSelf ? "" : ownerName + " "}出技能书：${shortBookName(book.name)} ×${qty}` +
-        `（本场 ${s.sessionTotal} 本，自己 ${s.sessionSelf} / 队友 ${s.sessionTeam}）`
+        `${watch ? " ★关注" : ""}（本场 ${s.sessionTotal} 本，自己 ${s.sessionSelf} / 队友 ${s.sessionTeam}）`
     );
     playBookChime();
     paintBookToast();
     if (HUD_MODULES.legacyBar) renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+    if (
+      HUD_MODULES.panel || HUD_MODULES.deathAlert ||
+      HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert
+    ) updateCombatPanel();
   }
   function resetBookSession() {
     state.books.sessionTotal = 0;
@@ -1855,6 +2202,7 @@
     if (!claimRareDrop(itemId, qty, owner)) return false;
     const name = itemDisplayName(itemId, drop.name) || `T8 #${itemId}`;
     const tier = Number(drop.tier) || 8;
+    const watch = !!drop.watch;
     const now = Date.now();
     const s = state.rares;
     const ownerName = isSelf ? "" : owner.name || "队友";
@@ -1885,16 +2233,31 @@
       ownerId: owner.id || "",
       ownerName,
       self: isSelf,
+      watch,
     });
     if (s.recent.length > 20) s.recent.length = 20;
+    pushTimeline({
+      at: now,
+      kind: "rare",
+      itemId,
+      name,
+      qty,
+      ownerId: owner.id || "",
+      ownerName,
+      self: isSelf,
+      watch,
+    });
     console.log(
       `[FishIdle战斗] ${isSelf ? "" : ownerName + " "}T8 超稀有：${name} ×${qty}` +
-        `（本场 ${s.sessionTotal} 个，自己 ${s.sessionSelf} / 队友 ${s.sessionTeam}）`
+        `${watch ? " ★关注" : ""}（本场 ${s.sessionTotal} 个，自己 ${s.sessionSelf} / 队友 ${s.sessionTeam}）`
     );
     playRareChime();
     paintBookToast();
     if (HUD_MODULES.legacyBar) renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) {
+    if (
+      HUD_MODULES.panel || HUD_MODULES.deathAlert ||
+      HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert
+    ) {
       updateCombatPanel();
     }
     return true;
@@ -1925,6 +2288,7 @@
         qty,
         name: e.name || itemDisplayName(itemId),
         tier: 8,
+        watch: isWatchedItem(itemId, e.name || itemDisplayName(itemId)),
         owner: { id: characterId() || "", self: true, name: "" },
       });
     });
@@ -1969,6 +2333,8 @@
     syncMonstersFromArg(arg);
     eventList(arg).forEach(ingestEvent);
     eventList(arg).forEach(ingestLootEvent); // v5.4.0：loot 事件也可能随 tick 到达
+    // v5.5.3：部分场景 gold 事件只在 CombatTick 里；与 PersonalProgress 共享去重
+    eventList(arg).forEach((entry, idx) => ingestGoldEvent(entry, idx));
     maybeIngestSkillProgress(arg); // v4.3.0 战斗 tick 里也可能带技能进度
     const st = arg.state || arg.State;
     if (st) {
@@ -1988,11 +2354,11 @@
       });
     }
     if (arg.encounterEnded || arg.EncounterEnded) {
-      stopCombatMeter();
+      stopCombatMeter("遭遇结束");
       return;
     }
     renderCombatHud();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel();
   }
   function combatRate(total) {
     // v5.1.0：统一使用本轮渲染算好的有效时长（游戏 startedAt / 重置时刻），
@@ -2098,6 +2464,7 @@
       <div class="fi-row fi-row-potion"></div>
       <div class="fi-row fi-row-book" style="display:none"></div>
       <div class="fi-row fi-row-rare" style="display:none"></div>
+      <div class="fi-row fi-row-watch" style="display:none"></div>
     `;
     block.querySelector(".fi-reset").addEventListener("click", resetCombatMeter);
     block.querySelector(".fi-hide").addEventListener("click", (e) => {
@@ -2128,6 +2495,7 @@
     const selfId = String(characterId() || "");
     const bookModel = bookAlertModel(Date.now()); // v5.4.0：顶栏也显示最近 12 秒的技能书提示
     const rareModel = rareAlertModel(Date.now()); // v5.5.0：T8 超稀有提示
+    const watchModel = watchAlertModel(Date.now()); // v5.6.0：关注物品提示
     // v5.1.0：优先用游戏的 combatState.startedAt（与游戏内“战斗时长”完全一致），
     // 重置后以重置时刻为起点；旧版用 DOM 文本猜时长，容易抓错，导致秒伤不对。
     const elapsedSec = combatElapsedSec(gameCombatSnapshot());
@@ -2186,6 +2554,12 @@
         const showRare = isSelf && rareModel;
         rareEl.style.display = showRare ? "" : "none";
         if (showRare) rareEl.textContent = rareAlertText(rareModel);
+      }
+      const watchEl = block.querySelector(".fi-row-watch");
+      if (watchEl) {
+        const showWatch = isSelf && watchModel;
+        watchEl.style.display = showWatch ? "" : "none";
+        if (showWatch) watchEl.textContent = watchAlertText(watchModel);
       }
     });
     while (wrap.children.length > list.length) wrap.lastChild.remove();
@@ -2507,6 +2881,13 @@
         flex-wrap: wrap;
         white-space: normal;
       }
+      #fi-combat-hud .fi-row-watch {
+        color: #67e8f9;
+        font-size: 13px;
+        min-height: 1.2em;
+        flex-wrap: wrap;
+        white-space: normal;
+      }
       #fi-combat-hud .fi-name { color: #93c5fd; }
       #fi-combat-hud .fi-idle {
         color: #999;
@@ -2579,6 +2960,7 @@
         #fi-combat-hud .fi-row-potion { font-size: 11px; }
         #fi-combat-hud .fi-row-book { font-size: 11px; }
         #fi-combat-hud .fi-row-rare { font-size: 11px; }
+        #fi-combat-hud .fi-row-watch { font-size: 11px; }
         #fi-combat-hud .fi-reset,
         #fi-combat-hud .fi-hide { font-size: 10px; padding: 0 5px; }
       }
@@ -2612,6 +2994,7 @@
     bookSound: false, // v5.4.0：技能书提示音（默认关闭，可在 ⚙ 里打开）
     rareAlert: true, // v5.5.0：T8 超稀有掉落提示
     rareSound: false, // v5.5.0：超稀有提示音（默认关闭）
+    watchAlert: true, // v5.6.0：重点关注物品提示
     hitRate: true,
     skillXph: true,
   };
@@ -2632,13 +3015,14 @@
     { key: "skills", label: "技能经验", desc: "各战斗技能经验/时与升级预计" },
     { key: "books", label: "技能书", desc: "本场技能书掉落数量、最近一本与学习状态" },
     { key: "rares", label: "T8 超稀有", desc: "本场 T8 超稀有材料掉落数量与最近一件" },
+    { key: "history", label: "战斗历史", desc: "最近 72 小时每场战斗与掉落时间线" },
     { key: "last", label: "上一场摘要", desc: "战斗结束后显示上一场统计" },
   ];
   const LAYOUT_PRESETS = {
     minimal: { label: "极简", groups: ["damage"] },
-    standard: { label: "标准", groups: ["overview", "damage", "economy", "potions", "books", "rares"] },
+    standard: { label: "标准", groups: ["overview", "damage", "economy", "potions", "books", "rares", "history"] },
     full: { label: "完整", groups: HUD_GROUPS.map((g) => g.key) },
-    profit: { label: "收益", groups: ["economy", "potions", "skills", "books", "rares"] },
+    profit: { label: "收益", groups: ["economy", "potions", "skills", "books", "rares", "history"] },
     custom: { label: "自定义", groups: null },
   };
   const LAYOUT_PRESET_ORDER = ["minimal", "standard", "full", "profit"];
@@ -2683,6 +3067,7 @@
     { key: "bookSound", label: "技能书提示音", desc: "掉落技能书时播放一声短提示音" },
     { key: "rareAlert", label: "T8 超稀有提示", desc: "掉落 T8 超稀有材料时弹出紫色浮层，并同步到面板/顶栏/画中画/标题" },
     { key: "rareSound", label: "T8 超稀有提示音", desc: "掉落 T8 超稀有材料时播放一声短提示音" },
+    { key: "watchAlert", label: "关注物品提示", desc: "掉落重点关注物品时弹出青色浮层，并记录到战斗历史" },
   ];
   let panelEl = null;
   let panelLastHtml = null;
@@ -2703,6 +3088,7 @@
   let titleAlertText = ""; // 当前写入的告警标题，恢复时只改回自己写过的那个
   const TITLE_ALERT = "☠ FishIdle 死亡告警"; // 与 FishIdle HUD 使用同一标题，避免两个脚本互相覆盖
   const TITLE_RARE = "✦ FishIdle T8 超稀有";
+  const TITLE_WATCH = "★ FishIdle 关注物品";
 
   function getPiniaStore(id) {
     const app = document.querySelector("#app")?.__vue_app__;
@@ -2831,7 +3217,7 @@
     if (!m || !m.items || !m.items.length) return "";
     const parts = m.items.slice(0, 3).map((i) => {
       const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
-      return `${who}${shortBookName(bookDisplayName(i.itemId, i.name))} ×${i.qty}`;
+      return `${i.watch ? "★ " : ""}${who}${shortBookName(bookDisplayName(i.itemId, i.name))} ×${i.qty}`;
     });
     let text = `📖 出技能书：${parts.join("、")}${m.items.length > 3 ? ` 等${m.items.length}种` : ""}`;
     if (text.length > max) text = text.slice(0, max - 1) + "…";
@@ -2846,6 +3232,7 @@
     } else if (isBookName(display)) {
       bits.push(`技能：${shortBookName(display)}`);
     }
+    if (item.watch) bits.push("★ 关注");
     if (item.self !== false) {
       if (item.known === true) bits.push(item.level != null ? `Lv.${item.level}` : "已学");
       else if (item.known === false) bits.push("未学习");
@@ -2921,14 +3308,52 @@
     if (!m || !m.items || !m.items.length) return "";
     const parts = m.items.slice(0, 3).map((i) => {
       const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
-      return `${who}${itemDisplayName(i.itemId, i.name)} ×${i.qty}`;
+      return `${i.watch ? "★ " : ""}${who}${itemDisplayName(i.itemId, i.name)} ×${i.qty}`;
     });
     let text = `✦ T8 超稀有：${parts.join("、")}${m.items.length > 3 ? ` 等${m.items.length}种` : ""}`;
     if (text.length > max) text = text.slice(0, max - 1) + "…";
     return text;
   }
+  function recentWatchItems(now) {
+    const map = new Map();
+    for (const d of state.combat.watchRecent || []) {
+      if (now - d.at > BOOK_ALERT_MS) continue;
+      const key = `${d.itemId}|${d.ownerId || ""}`;
+      const cur = map.get(key);
+      if (cur) {
+        cur.qty += d.qty;
+        if (d.at > cur.at) {
+          cur.at = d.at;
+          cur.name = d.name;
+          cur.ownerName = d.ownerName;
+          cur.self = d.self;
+        }
+      } else {
+        map.set(key, { ...d });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.at - a.at);
+  }
+  function watchAlertModel(now) {
+    if (!HUD_MODULES.watchAlert) return null;
+    const items = recentWatchItems(now).map((d) => ({
+      ...d,
+      name: itemDisplayName(d.itemId, d.name),
+    }));
+    return items.length ? { items } : null;
+  }
+  function watchAlertText(m, max = 52) {
+    if (!m || !m.items || !m.items.length) return "";
+    const parts = m.items.slice(0, 3).map((i) => {
+      const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
+      return `${who}${itemDisplayName(i.itemId, i.name)} ×${i.qty}`;
+    });
+    let text = `★ 关注物品：${parts.join("、")}${m.items.length > 3 ? ` 等${m.items.length}种` : ""}`;
+    if (text.length > max) text = text.slice(0, max - 1) + "…";
+    return text;
+  }
   function rareMetaText(item) {
-    return `T${Number(item.tier) || 8} · 超稀有${item.self === false ? " · 队友掉落" : ""}`;
+    return `T${Number(item.tier) || 8} · 超稀有${item.watch ? " · ★ 关注" : ""}${item.self === false ? " · 队友掉落" : ""}`;
   }
   function raresSection(now) {
     if (!hudLayout.groups.rares) return null;
@@ -2959,6 +3384,51 @@
       });
     }
     return { title: "T8 超稀有", rows };
+  }
+  function fmtHistoryTime(ms) {
+    const d = new Date(Number(ms) || 0);
+    if (Number.isNaN(d.getTime())) return "--";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+  function fmtHistoryTimeSec(ms) {
+    const d = new Date(Number(ms) || 0);
+    if (Number.isNaN(d.getTime())) return "--";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+  function historyRecordsNewest() {
+    return historyState.records.slice().sort((a, b) => Number(b.endedAt) - Number(a.endedAt));
+  }
+  function recordDropCounts(rec) {
+    let book = 0;
+    let rare = 0;
+    let watch = 0;
+    (rec.drops || []).forEach((d) => {
+      if (d.kind === "book") book += Number(d.qty) || 0;
+      else if (d.kind === "rare") rare += Number(d.qty) || 0;
+      else if (d.watch) watch += Number(d.qty) || 0;
+      if (d.watch && d.kind !== "item") watch += Number(d.qty) || 0;
+    });
+    if (!watch) watch = (rec.watchCounts || []).reduce((n, w) => n + (Number(w.qty) || 0), 0);
+    return { book, rare, watch };
+  }
+  function historySection(now) {
+    if (!hudLayout.groups.history) return null;
+    const records = historyRecordsNewest().slice(0, 5);
+    if (!records.length) {
+      return { title: "战斗历史", rows: [{ label: "暂无记录", value: `保留 ${historyState.retentionHours}h` }] };
+    }
+    const rows = records.map((rec) => {
+      const c = recordDropCounts(rec);
+      const flags = [c.book ? `📖${c.book}` : "", c.rare ? `✦${c.rare}` : "", c.watch ? `★${c.watch}` : ""].filter(Boolean).join(" ");
+      return {
+        label: `${fmtHistoryTime(rec.endedAt)} ${rec.zoneName || "未知区域"}`,
+        value: `${fmtSpan(rec.durationSec)} · ${fmtGold(rec.fighters?.find((f) => f.self)?.dealt || 0)}${flags ? ` · ${flags}` : ""}`,
+      };
+    });
+    rows.push({ label: `共 ${historyState.records.length} 场`, value: `点击 📜 查看全部` });
+    return { title: "战斗历史", rows };
   }
   let bookAudioCtx = null;
   let lastBookChimeAt = 0;
@@ -3053,6 +3523,7 @@
         margin-bottom: 2px;
       }
       #fi-book-toast .fi-rare-title { color: #c084fc; }
+      #fi-book-toast .fi-watch-title { color: #67e8f9; }
       #fi-book-toast .fi-book-title:not(:first-child) {
         margin-top: 6px;
         padding-top: 5px;
@@ -3098,15 +3569,17 @@
     const now = Date.now();
     const bookM = bookAlertModel(now);
     const rareM = rareAlertModel(now);
-    if (!bookM && !rareM) {
+    const watchM = watchAlertModel(now);
+    if (!bookM && !rareM && !watchM) {
       removeBookToast();
       return;
     }
     if (!document.body) return;
     const el = ensureBookToast();
     const sig = [
-      ...(bookM ? bookM.items.map((i) => `b:${i.itemId}:${i.ownerId}:${i.qty}:${i.known}:${i.level}:${i.stock}`) : []),
-      ...(rareM ? rareM.items.map((i) => `r:${i.itemId}:${i.ownerId}:${i.qty}:${i.tier}`) : []),
+      ...(bookM ? bookM.items.map((i) => `b:${i.itemId}:${i.ownerId}:${i.qty}:${i.known}:${i.level}:${i.stock}:${i.watch}`) : []),
+      ...(rareM ? rareM.items.map((i) => `r:${i.itemId}:${i.ownerId}:${i.qty}:${i.tier}:${i.watch}`) : []),
+      ...(watchM ? watchM.items.map((i) => `w:${i.itemId}:${i.ownerId}:${i.qty}`) : []),
     ].join("|");
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
@@ -3116,7 +3589,7 @@
         const meta = rareMetaText(i);
         const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
         const name = itemDisplayName(i.itemId, i.name);
-        return `<div class="fi-book-item">${escHtml(who + name)} ×${i.qty}</div>${meta ? `<div class="fi-book-meta">${escHtml(meta)}</div>` : ""}`;
+        return `<div class="fi-book-item">${i.watch ? "★ " : ""}${escHtml(who + name)} ×${i.qty}</div>${meta ? `<div class="fi-book-meta">${escHtml(meta)}</div>` : ""}`;
       });
       const more = rareM.items.length > 3 ? `<div class="fi-book-meta">…等 ${rareM.items.length} 种</div>` : "";
       html += `<div class="fi-book-title fi-rare-title">✦ T8 超稀有</div>${items.join("")}${more}`;
@@ -3126,10 +3599,19 @@
         const meta = bookMetaText(i);
         const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
         const name = bookDisplayName(i.itemId, i.name);
-        return `<div class="fi-book-item">${escHtml(who + name)} ×${i.qty}</div>${meta ? `<div class="fi-book-meta">${escHtml(meta)}</div>` : ""}`;
+        return `<div class="fi-book-item">${i.watch ? "★ " : ""}${escHtml(who + name)} ×${i.qty}</div>${meta ? `<div class="fi-book-meta">${escHtml(meta)}</div>` : ""}`;
       });
       const more = bookM.items.length > 3 ? `<div class="fi-book-meta">…等 ${bookM.items.length} 种</div>` : "";
       html += `<div class="fi-book-title">📖 出技能书</div>${items.join("")}${more}`;
+    }
+    if (watchM) {
+      const items = watchM.items.slice(0, 3).map((i) => {
+        const who = i.self === false ? `${i.ownerName || "队友"} · ` : "";
+        const name = itemDisplayName(i.itemId, i.name);
+        return `<div class="fi-book-item">${escHtml(who + name)} ×${i.qty}</div><div class="fi-book-meta">★ 关注物品</div>`;
+      });
+      const more = watchM.items.length > 3 ? `<div class="fi-book-meta">…等 ${watchM.items.length} 种</div>` : "";
+      html += `<div class="fi-book-title fi-watch-title">★ 关注掉落</div>${items.join("")}${more}`;
     }
     el.innerHTML = html;
   }
@@ -3182,11 +3664,20 @@
   function alertText(a) {
     return a?.reviveIn != null ? `☠ 已死亡（${fmtSpan(a.reviveIn)} 后复活）` : "☠ 已死亡";
   }
-  function applyPanelTitle(alert, bookAlert, rareAlert, now) {
+  function applyPanelTitle(alert, bookAlert, rareAlert, watchAlert, now) {
     if (!HUD_MODULES.deathAlert) alert = null;
     if (!HUD_MODULES.bookAlert) bookAlert = null;
     if (!HUD_MODULES.rareAlert) rareAlert = null;
-    const wanted = alert ? TITLE_ALERT : rareAlert ? TITLE_RARE : bookAlert ? BOOK_TITLE : "";
+    if (!HUD_MODULES.watchAlert) watchAlert = null;
+    const wanted = alert
+      ? TITLE_ALERT
+      : rareAlert
+        ? TITLE_RARE
+        : watchAlert
+          ? TITLE_WATCH
+          : bookAlert
+            ? BOOK_TITLE
+            : "";
     if (!wanted) {
       if (titleAlertOn) {
         if (!titleAliveSince) titleAliveSince = now;
@@ -3262,9 +3753,12 @@
   function buildPanelModel() {
     const now = Date.now();
     const snap = gameCombatSnapshot();
+    if (snap?.zoneName) state.combat.zoneName = snap.zoneName;
+    if (snap?.kills != null) state.combat.kills = Number(snap.kills) || 0;
     const alert = panelDeathAlert(now, snap);
     const bookAlert = bookAlertModel(now); // v5.4.0：最近 12 秒的技能书掉落横幅
     const rareAlert = rareAlertModel(now); // v5.5.0：最近 12 秒的 T8 超稀有横幅
+    const watchAlert = watchAlertModel(now); // v5.6.0：最近 12 秒的关注物品横幅
     const status = panelStatusText(now, snap);
     const sections = [];
     const G = hudLayout.groups;
@@ -3306,9 +3800,25 @@
           const rares = raresSection(now);
           if (rares) sections.push(rares);
         }
-        return { status, sections, alert, bookAlert, rareAlert, empty: null };
+        if (G.history) {
+          const history = historySection(now);
+          if (history) sections.push(history);
+        }
+        return { status, sections, alert, bookAlert, rareAlert, watchAlert, empty: null };
       }
-      return { status, sections, alert, bookAlert, rareAlert, empty: idleHudText() };
+      if (G.history) {
+        const history = historySection(now);
+        if (history) sections.push(history);
+      }
+      return {
+        status,
+        sections,
+        alert,
+        bookAlert,
+        rareAlert,
+        watchAlert,
+        empty: sections.length ? null : idleHudText(),
+      };
     }
     if (G.overview) {
       const fightRows = [];
@@ -3400,7 +3910,11 @@
       const rares = raresSection(now);
       if (rares) sections.push(rares);
     }
-    return { status, sections, alert, bookAlert, rareAlert, empty: sections.length ? null : "未选择显示内容（点击 ⚙ 设置）" };
+    if (G.history) {
+      const history = historySection(now);
+      if (history) sections.push(history);
+    }
+    return { status, sections, alert, bookAlert, rareAlert, watchAlert, empty: sections.length ? null : "未选择显示内容（点击 ⚙ 设置）" };
   }
   function injectPanelStyle() {
     if (document.getElementById("fi-combat-panel-style")) return;
@@ -3552,6 +4066,11 @@
       #fi-combat-panel .fi-p-alert--rare {
         background: #5b21b6;
         color: #ede9fe;
+        animation: none;
+      }
+      #fi-combat-panel .fi-p-alert--watch {
+        background: #155e75;
+        color: #cffafe;
         animation: none;
       }
       #fi-combat-panel .fi-p-options {
@@ -3719,6 +4238,7 @@
           <span class="fi-p-title">⚔ 战斗统计</span>
           <span class="fi-p-status"></span>
           <span class="fi-p-spacer"></span>
+          <button type="button" class="fi-p-btn fi-p-history" title="战斗历史（默认保留 72 小时）">📜</button>
           <button type="button" class="fi-p-btn fi-p-pip" title="置顶小窗（无网址栏，浏览器最小化仍可见）">📌</button>
           <button type="button" class="fi-p-btn fi-p-ka" title="保持活跃">⚡</button>
           <button type="button" class="fi-p-btn fi-p-opt" title="显示选项（内容组合 / 贴片 / 伤害口径）">⚙</button>
@@ -3762,6 +4282,7 @@
       } catch (_) {}
       applyPanelCollapsed();
     });
+    panelEl.querySelector(".fi-p-history").addEventListener("click", openHistoryOverlay);
     panelEl.querySelector(".fi-p-pip").addEventListener("click", togglePanelPip);
     panelEl.querySelector(".fi-p-ka").addEventListener("click", () => setKeepAlive(!keepAlive.on));
     panelEl.querySelector(".fi-p-opt").addEventListener("click", () => {
@@ -3834,6 +4355,7 @@
     const lines = [{ text: "⚔ 战斗统计" + (m.status ? `  ${m.status}` : ""), font: "600 13px system-ui", color: "#dfe6f0" }];
     if (m.alert) lines.push({ banner: alertText(m.alert) });
     if (m.rareAlert) lines.push({ banner: rareAlertText(m.rareAlert, 28), rare: true });
+    if (m.watchAlert) lines.push({ banner: watchAlertText(m.watchAlert, 28), watch: true });
     if (m.bookAlert) lines.push({ banner: bookAlertText(m.bookAlert, 28), book: true });
     if (m.empty) lines.push({ text: m.empty, font: "12px system-ui", color: "rgba(223,230,240,.5)" });
     for (const s of m.sections) {
@@ -3906,7 +4428,7 @@
         continue;
       }
       if (l.banner) {
-        c.fillStyle = l.rare ? "#6d28d9" : l.book ? "#92400e" : "#b91c1c";
+        c.fillStyle = l.rare ? "#6d28d9" : l.watch ? "#155e75" : l.book ? "#92400e" : "#b91c1c";
         c.fillRect(PAD - 4, y, W - (PAD - 4) * 2, LH);
         c.fillStyle = "#fff";
         c.font = "700 12px system-ui";
@@ -3954,7 +4476,10 @@
     const rareBanner = m.rareAlert
       ? `<div class="fi-p-alert fi-p-alert--rare">${escHtml(rareAlertText(m.rareAlert))}</div>`
       : "";
-    const html = banner + rareBanner + bookBanner + (m.empty
+    const watchBanner = m.watchAlert
+      ? `<div class="fi-p-alert fi-p-alert--watch">${escHtml(watchAlertText(m.watchAlert))}</div>`
+      : "";
+    const html = banner + rareBanner + watchBanner + bookBanner + (m.empty
       ? `<div class="fi-p-empty">${escHtml(m.empty)}</div>`
       : m.sections.map(panelSection).join(""));
     const body = el.querySelector(".fi-p-body");
@@ -3977,7 +4502,7 @@
         getPiniaStore("combatVfx")?.prune?.();
       } catch (_) {}
     }
-    if (!HUD_MODULES.panel && !HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert) {
+    if (!HUD_MODULES.panel && !HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert && !HUD_MODULES.watchAlert) {
       if (panelEl) removePanel();
       return;
     }
@@ -3988,7 +4513,7 @@
       return;
     }
     const m = buildPanelModel();
-    applyPanelTitle(m.alert, m.bookAlert, m.rareAlert, Date.now());
+    applyPanelTitle(m.alert, m.bookAlert, m.rareAlert, m.watchAlert, Date.now());
     if (!HUD_MODULES.panel) {
       if (panelEl) removePanel();
       return;
@@ -4017,6 +4542,307 @@
       if (key && key in HUD_MODULES) cb.checked = !!HUD_MODULES[key];
     });
   }
+  function injectHistoryStyle() {
+    if (document.getElementById("fi-history-style")) return;
+    const css = document.createElement("style");
+    css.id = "fi-history-style";
+    css.textContent = `
+      #fi-combat-history-overlay {
+        position: fixed; inset: 0; z-index: 2147483002;
+        display: flex; align-items: center; justify-content: center;
+        font: 12px/1.55 system-ui, sans-serif; color: #dfe6f0;
+      }
+      #fi-combat-history-overlay .fi-hist-backdrop {
+        position: absolute; inset: 0; background: rgba(0, 0, 0, .62);
+      }
+      #fi-combat-history-overlay .fi-hist-dialog {
+        position: relative; width: min(920px, 94vw); max-height: 86vh;
+        display: flex; flex-direction: column; border-radius: 12px;
+        background: #10141c; border: 1px solid rgba(120, 160, 255, .28);
+        box-shadow: 0 18px 60px rgba(0, 0, 0, .6); overflow: hidden;
+      }
+      #fi-combat-history-overlay .fi-hist-head {
+        display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+        border-bottom: 1px solid rgba(120, 160, 255, .18); flex: 0 0 auto;
+      }
+      #fi-combat-history-overlay .fi-hist-title { font-weight: 700; font-size: 14px; }
+      #fi-combat-history-overlay .fi-hist-meta { opacity: .55; font-size: 11px; }
+      #fi-combat-history-overlay .fi-hist-actions { margin-left: auto; display: flex; gap: 6px; }
+      #fi-combat-history-overlay button {
+        all: unset; cursor: pointer; padding: 3px 9px; border-radius: 6px;
+        background: #1e293b; border: 1px solid #475569; color: #e2e8f0; font-size: 11px;
+      }
+      #fi-combat-history-overlay button:hover { background: #334155; }
+      #fi-combat-history-overlay .fi-hist-list {
+        padding: 8px 12px 14px; overflow: auto; min-height: 0;
+        touch-action: pan-y; overscroll-behavior: contain;
+      }
+      #fi-combat-history-overlay .fi-hist-item {
+        border: 1px solid rgba(255,255,255,.07); border-radius: 8px;
+        margin-bottom: 6px; background: rgba(255,255,255,.02);
+      }
+      #fi-combat-history-overlay summary {
+        cursor: pointer; padding: 7px 10px; font-weight: 600;
+        list-style: none; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap;
+      }
+      #fi-combat-history-overlay summary::-webkit-details-marker { display: none; }
+      #fi-combat-history-overlay .fi-hist-zone { color: #93c5fd; }
+      #fi-combat-history-overlay .fi-hist-reason { color: #e8b45a; font-size: 11px; }
+      #fi-combat-history-overlay .fi-hist-nums { color: rgba(223,230,240,.65); font-size: 11px; }
+      #fi-combat-history-overlay .fi-hist-body { padding: 0 10px 10px; }
+      #fi-combat-history-overlay .fi-hist-kv {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 4px 10px; margin: 4px 0 8px;
+      }
+      #fi-combat-history-overlay .fi-hist-kv span { opacity: .65; }
+      #fi-combat-history-overlay .fi-hist-team { display: grid; gap: 3px; margin-bottom: 8px; }
+      #fi-combat-history-overlay .fi-hist-team-row {
+        display: grid; grid-template-columns: minmax(70px, 1.4fr) repeat(3, minmax(0, 1fr));
+        gap: 6px; font-variant-numeric: tabular-nums; font-size: 11px;
+      }
+      #fi-combat-history-overlay .fi-hist-team-row.head { opacity: .45; }
+      #fi-combat-history-overlay .fi-hist-drop {
+        padding: 3px 0; border-top: 1px solid rgba(255,255,255,.05);
+        display: flex; gap: 7px; align-items: baseline; flex-wrap: wrap;
+      }
+      #fi-combat-history-overlay .fi-hist-offset { color: rgba(223,230,240,.45); font-variant-numeric: tabular-nums; }
+      #fi-combat-history-overlay .fi-hist-drop.watch { color: #67e8f9; }
+      #fi-combat-history-overlay .fi-hist-empty { opacity: .45; padding: 4px 0; }
+      #fi-combat-history-overlay .fi-hist-foot { opacity: .45; font-size: 10px; margin-top: 5px; }
+      #fi-combat-panel .fi-watch-row { display: flex; gap: 5px; margin-bottom: 5px; }
+      #fi-combat-panel .fi-watch-row input {
+        all: unset; box-sizing: border-box; flex: 1; min-width: 0;
+        padding: 3px 7px; border-radius: 6px; background: rgba(255,255,255,.06);
+        color: #dfe6f0; border: 1px solid rgba(255,255,255,.12); font-size: 11px;
+      }
+      #fi-combat-panel .fi-watch-row input::placeholder { color: rgba(223,230,240,.35); }
+      #fi-combat-panel .fi-watch-row select {
+        all: unset; box-sizing: border-box; padding: 2px 6px; border-radius: 6px;
+        background: rgba(255,255,255,.06); color: #dfe6f0;
+        border: 1px solid rgba(255,255,255,.12); font-size: 11px; cursor: pointer;
+      }
+      #fi-combat-panel .fi-watch-row button {
+        all: unset; cursor: pointer; padding: 2px 8px; border-radius: 6px;
+        background: #1e293b; border: 1px solid #475569; color: #e2e8f0; font-size: 11px;
+      }
+      #fi-combat-panel .fi-watch-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
+      #fi-combat-panel .fi-watch-chip {
+        display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px;
+        border-radius: 999px; background: rgba(34,211,238,.12); color: #67e8f9;
+        border: 1px solid rgba(34,211,238,.35); font-size: 10px;
+      }
+      #fi-combat-panel .fi-watch-chip button {
+        all: unset; cursor: pointer; color: #a5f3fc; font-weight: 700;
+      }
+      #fi-combat-panel .fi-watch-status { font-size: 10px; opacity: .55; min-height: 1em; }
+      #fi-combat-panel .fi-hist-open-btn { margin-top: 4px; }
+      @media (max-width: 640px) {
+        #fi-combat-history-overlay .fi-hist-dialog { width: 96vw; max-height: 90vh; }
+        #fi-combat-history-overlay .fi-hist-kv { grid-template-columns: 1fr 1fr; }
+      }
+    `;
+    (document.head || document.documentElement).appendChild(css);
+  }
+  function historyDropHtml(d) {
+    const icon = d.kind === "book" ? "📖" : d.kind === "rare" ? "✦" : "★";
+    const owner = d.self === false ? `${d.ownerName || "队友"} · ` : "";
+    const cls = d.watch ? "fi-hist-drop watch" : "fi-hist-drop";
+    return `<div class="${cls}">
+      <span class="fi-hist-offset">+${escHtml(fmtSpan(Number(d.offsetSec) || 0))}</span>
+      <span>${icon} ${escHtml(owner)}${escHtml(d.name)} ×${d.qty}</span>
+      <span class="fi-hist-offset">${escHtml(fmtHistoryTimeSec(d.at))}</span>
+    </div>`;
+  }
+  function historyRecordHtml(rec) {
+    const c = recordDropCounts(rec);
+    const self = rec.fighters.find((f) => f.self);
+    const team = rec.fighters
+      .map(
+        (f) =>
+          `<div class="fi-hist-team-row"><span>${escHtml(f.name)}</span><span>${fmtGold(f.dealt || 0)}</span><span>${fmtRate(f.dps || 0)}</span><span>${f.deaths || 0}</span></div>`
+      )
+      .join("");
+    const drops = (rec.drops || []).slice().sort((a, b) => a.at - b.at);
+    const dropsHtml = drops.length
+      ? drops.map(historyDropHtml).join("")
+      : `<div class="fi-hist-empty">无技能书 / 超稀有 / 关注掉落</div>`;
+    const flags = [
+      c.book ? `📖 ${c.book}` : "",
+      c.rare ? `✦ ${c.rare}` : "",
+      c.watch ? `★ ${c.watch}` : "",
+    ].filter(Boolean).join(" · ");
+    return `<details class="fi-hist-item">
+      <summary>
+        <span>${escHtml(fmtHistoryTimeSec(rec.endedAt))}</span>
+        <span class="fi-hist-zone">${escHtml(rec.zoneName || "未知区域")}</span>
+        <span class="fi-hist-nums">${escHtml(fmtSpan(rec.durationSec))} · ${escHtml(rec.reason)}${flags ? ` · ${escHtml(flags)}` : ""}</span>
+      </summary>
+      <div class="fi-hist-body">
+        <div class="fi-hist-kv">
+          <div><span>总伤</span> ${escHtml(fmtGold(self?.dealt || 0))}（${escHtml(fmtRate(rec.durationSec > 0 ? (self?.dealt || 0) / rec.durationSec : 0))}/秒）</div>
+          <div><span>本场金币</span> ${escHtml(fmtGold(rec.gold || 0))}（分均 ${escHtml(fmtGold(rec.durationSec > 0 ? (rec.gold || 0) / rec.durationSec * 60 : 0))}）</div>
+          <div><span>经验</span> ${escHtml(fmtGold(rec.xp || 0))}</div>
+          <div><span>击杀</span> ${rec.kills || 0}</div>
+        </div>
+        <div class="fi-hist-team">
+          <div class="fi-hist-team-row head"><span>玩家</span><span>总伤</span><span>秒伤</span><span>死亡</span></div>
+          ${team}
+        </div>
+        ${dropsHtml}
+        ${rec.dropsTruncated ? `<div class="fi-hist-foot">掉落过多，仅保留最近 ${HISTORY_MAX_DROPS} 条</div>` : ""}
+      </div>
+    </details>`;
+  }
+  function renderHistoryOverlay() {
+    const overlay = document.getElementById("fi-combat-history-overlay");
+    if (!overlay) return;
+    const list = overlay.querySelector(".fi-hist-list");
+    if (!list) return;
+    const records = historyRecordsNewest().slice(0, 200);
+    const scrollTop = list.scrollTop;
+    list.innerHTML = records.length
+      ? records.map(historyRecordHtml).join("")
+      : `<div class="fi-hist-empty">暂无战斗记录。结束一场战斗后会自动保存。</div>`;
+    list.scrollTop = scrollTop;
+    const meta = overlay.querySelector(".fi-hist-meta");
+    if (meta) {
+      meta.textContent = `共 ${historyState.records.length} 场 · 保留 ${historyState.retentionHours}h · 仅显示最近 200 场`;
+    }
+  }
+  function openHistoryOverlay() {
+    injectHistoryStyle();
+    let overlay = document.getElementById("fi-combat-history-overlay");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "fi-combat-history-overlay";
+      overlay.innerHTML = `
+        <div class="fi-hist-backdrop" data-fi-history-close></div>
+        <div class="fi-hist-dialog">
+          <div class="fi-hist-head">
+            <span class="fi-hist-title">📜 战斗历史</span>
+            <span class="fi-hist-meta"></span>
+            <span class="fi-hist-actions">
+              <button type="button" data-fi-history-clear>清空历史</button>
+              <button type="button" data-fi-history-close>关闭</button>
+            </span>
+          </div>
+          <div class="fi-hist-list"></div>
+        </div>`;
+      document.body.appendChild(overlay);
+    }
+    renderHistoryOverlay();
+  }
+  function closeHistoryOverlay() {
+    document.getElementById("fi-combat-history-overlay")?.remove();
+  }
+  function clearHistory() {
+    if (!historyState.records.length) return;
+    if (typeof confirm === "function" && !confirm("确定清空全部战斗历史？")) return;
+    historyState.records = [];
+    saveHistory();
+    refreshHistoryUi();
+    renderHistoryOverlay();
+  }
+  function resolveWatchItems() {
+    if (!itemCatalog.size || !historyState.watch.length) return false;
+    let changed = false;
+    historyState.watch.forEach((w) => {
+      const info =
+        (w.itemId != null && itemCatalog.get(Number(w.itemId))) ||
+        [...itemCatalog.values()].find((it) => it.name === w.name);
+      if (!info) return;
+      if (w.itemId == null && info.itemId != null) {
+        w.itemId = Number(info.itemId);
+        changed = true;
+      }
+      if (info.name && w.name !== info.name) {
+        w.name = info.name;
+        changed = true;
+      }
+    });
+    if (changed) saveHistory();
+    return changed;
+  }
+  function watchListHtml() {
+    const chips = historyState.watch
+      .map(
+        (w, i) =>
+          `<span class="fi-watch-chip">${escHtml(w.name || `#${w.itemId}`)}<button type="button" data-fi-watch-remove="${i}" title="移除关注">×</button></span>`
+      )
+      .join("");
+    const options = [...itemCatalog.values()]
+      .slice(0, 900)
+      .map((it) => `<option value="${escHtml(it.name)}"></option>`)
+      .join("");
+    return `<div class="fi-cfg-head">战斗历史 <span>默认保留 72 小时，结束一场战斗后自动记录</span></div>
+      <div class="fi-watch-row">
+        <select data-fi-retention title="战斗历史保留时长">
+          ${HISTORY_RETENTION_OPTIONS.map((h) => `<option value="${h}"${historyState.retentionHours === h ? " selected" : ""}>${h < 168 ? h + "h" : h / 24 + "天"}</option>`).join("")}
+        </select>
+        <button type="button" data-fi-history-open>查看全部</button>
+      </div>
+      <div class="fi-cfg-head">重点关注物品 <span>物品名或 ID，掉落后会提示并记入历史</span></div>
+      <div class="fi-watch-row">
+        <input type="text" data-fi-watch-input list="fi-watch-datalist" placeholder="如 王座碎冕 / 125">
+        <button type="button" data-fi-watch-add>添加</button>
+      </div>
+      <datalist id="fi-watch-datalist">${options}</datalist>
+      <div class="fi-watch-chips">${chips || `<span class="fi-watch-status">暂未关注物品</span>`}</div>
+      <div class="fi-watch-status" data-fi-watch-status></div>`;
+  }
+  function setWatchStatus(text) {
+    document.querySelectorAll("[data-fi-watch-status]").forEach((el) => {
+      el.textContent = text || "";
+    });
+  }
+  function addWatchItem(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return;
+    let itemId = null;
+    let name = text;
+    if (/^\d+$/.test(text)) {
+      itemId = Number(text);
+      name = itemCatalog.get(itemId)?.name || `#${itemId}`;
+    } else {
+      const info = [...itemCatalog.values()].find(
+        (it) => it.name === text || shortBookName(it.name) === text
+      );
+      if (info) {
+        itemId = Number(info.itemId);
+        name = info.name;
+      } else {
+        setWatchStatus("未找到该物品，请用目录中的名称或 itemId");
+        return;
+      }
+    }
+    if (historyState.watch.some((w) => (itemId != null && w.itemId === itemId) || w.name === name)) {
+      setWatchStatus("已经在关注列表中");
+      return;
+    }
+    historyState.watch.push({ itemId, name });
+    if (historyState.watch.length > 50) historyState.watch.length = 50;
+    saveHistory();
+    renderLayoutConfigs();
+    setWatchStatus(`已关注：${name}`);
+    refreshHistoryUi();
+  }
+  function removeWatchItem(index) {
+    const i = Number(index);
+    if (!Number.isInteger(i) || i < 0 || i >= historyState.watch.length) return;
+    historyState.watch.splice(i, 1);
+    saveHistory();
+    renderLayoutConfigs();
+    refreshHistoryUi();
+  }
+  function setHistoryRetention(hours) {
+    const h = Number(hours);
+    if (!HISTORY_RETENTION_OPTIONS.includes(h)) return;
+    historyState.retentionHours = h;
+    pruneHistory(Date.now(), false);
+    saveHistory();
+    renderLayoutConfigs();
+    refreshHistoryUi();
+  }
   function layoutConfigHtml() {
     const chips = Object.entries(LAYOUT_PRESETS)
       .map(([key, p]) =>
@@ -4035,6 +4861,7 @@
       <div class="fi-cfg-groups">${groups}</div>
       <div class="fi-cfg-head">附加显示</div>
       <div class="fi-cfg-groups fi-cfg-groups--extras">${extras}</div>
+      ${watchListHtml()}
       <div class="fi-cfg-foot">
         <label title="关闭时与游戏内战斗统计一致（有效伤害，不含溢出）"><input type="checkbox" data-fi-raw${hudLayout.rawDamage ? " checked" : ""}> 伤害含溢出</label>
         <button type="button" class="fi-cfg-btn" data-fi-reset>重置统计</button>
@@ -4042,6 +4869,7 @@
   }
   function renderLayoutConfigs() {
     injectPanelStyle();
+    injectHistoryStyle();
     const html = layoutConfigHtml();
     document.querySelectorAll("[data-fi-layout]").forEach((el) => {
       const scrollTop = el.scrollTop;
@@ -4051,7 +4879,7 @@
     syncModuleCheckboxes();
   }
   function refreshPanelNow() {
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel();
   }
   function setLayoutPreset(name) {
     if (!LAYOUT_PRESETS[name]) return;
@@ -4093,6 +4921,44 @@
         e.preventDefault();
         e.stopPropagation();
         resetCombatMeter();
+        return;
+      }
+      const openHistory = e.target.closest?.("[data-fi-history-open]");
+      if (openHistory) {
+        e.preventDefault();
+        e.stopPropagation();
+        openHistoryOverlay();
+        return;
+      }
+      const closeHistory = e.target.closest?.("[data-fi-history-close]");
+      if (closeHistory) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeHistoryOverlay();
+        return;
+      }
+      const clearHistoryBtn = e.target.closest?.("[data-fi-history-clear]");
+      if (clearHistoryBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        clearHistory();
+        return;
+      }
+      const watchRemove = e.target.closest?.("[data-fi-watch-remove]");
+      if (watchRemove) {
+        e.preventDefault();
+        e.stopPropagation();
+        removeWatchItem(watchRemove.dataset.fiWatchRemove);
+        return;
+      }
+      const watchAdd = e.target.closest?.("[data-fi-watch-add]");
+      if (watchAdd) {
+        e.preventDefault();
+        e.stopPropagation();
+        const input = watchAdd.closest(".fi-watch-row")?.querySelector("[data-fi-watch-input]");
+        addWatchItem(input?.value);
+        if (input) input.value = "";
+        return;
       }
     },
     true
@@ -4114,7 +4980,26 @@
       if (moduleCb) {
         const key = moduleCb.dataset.fiModule;
         if (key in HUD_MODULES) setPanelModule(key, moduleCb.checked);
+        return;
       }
+      const retention = e.target.closest?.("[data-fi-retention]");
+      if (retention) setHistoryRetention(retention.value);
+    },
+    true
+  );
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape") {
+        closeHistoryOverlay();
+        return;
+      }
+      if (e.key !== "Enter") return;
+      const input = e.target.closest?.("[data-fi-watch-input]");
+      if (!input) return;
+      e.preventDefault();
+      addWatchItem(input.value);
+      input.value = "";
     },
     true
   );
@@ -4146,9 +5031,9 @@
     if (!HUD_MODULES.panel) removePanel();
     if (!HUD_MODULES.hitRate) document.getElementById("fi-hit-rate")?.remove();
     if (!HUD_MODULES.skillXph) document.querySelectorAll(".fi-skill-xph").forEach((n) => n.remove());
-    if (!HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert) removeBookToast();
-    if (!HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert) {
-      applyPanelTitle(null, null, null, Date.now());
+    if (!HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert && !HUD_MODULES.watchAlert) removeBookToast();
+    if (!HUD_MODULES.deathAlert && !HUD_MODULES.bookAlert && !HUD_MODULES.rareAlert && !HUD_MODULES.watchAlert) {
+      applyPanelTitle(null, null, null, null, Date.now());
     }
     if (HUD_MODULES.legacyBar) {
       const hud = document.getElementById("fi-combat-hud");
@@ -4160,8 +5045,8 @@
       hideLegacyHud();
     }
     syncModuleCheckboxes();
-    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) updateCombatPanel();
-    if (HUD_MODULES.bookAlert || HUD_MODULES.rareAlert) paintBookToast(); // 重新打开提示时立即恢复浮层，不等 700ms 轮询
+    if (HUD_MODULES.panel || HUD_MODULES.deathAlert || HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) updateCombatPanel();
+    if (HUD_MODULES.bookAlert || HUD_MODULES.rareAlert || HUD_MODULES.watchAlert) paintBookToast(); // 重新打开提示时立即恢复浮层，不等 700ms 轮询
   }
   function setPanelModule(key, on) {
     if (!(key in HUD_MODULES)) return;
@@ -4171,6 +5056,17 @@
     applyPanelModules();
     renderLayoutConfigs();
   }
+  window.addEventListener("beforeunload", () => {
+    try {
+      if (pendingHistoryRecord) flushHistoryRecord();
+    } catch (_) {}
+  });
+  window.addEventListener("storage", (e) => {
+    if (!e || e.key !== HISTORY_LS) return;
+    loadHistory();
+    refreshHistoryUi();
+    renderLayoutConfigs();
+  });
   window.addEventListener("resize", () => {
     if (!panelEl) return;
     const rect = panelEl.getBoundingClientRect();
@@ -4179,7 +5075,7 @@
 
   setInterval(() => {
     if (!document.body) return;
-    if (state.combat.active && gameInCombatUi() === false) stopCombatMeter();
+    if (state.combat.active && gameInCombatUi() === false) stopCombatMeter("界面结束");
     if (state.combat.active) {
       scrapeCombatPotionQty();
       fetchPotionSlots(false);
