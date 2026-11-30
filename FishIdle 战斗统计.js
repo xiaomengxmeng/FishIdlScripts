@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FishIdle 战斗统计
 // @namespace    fishidle-market-tracker
-// @version      5.11.3
+// @version      5.11.4
 // @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币（只统计战斗掉落金币，交易行/邮件领取不计入）/按怪命中率/组队分块；战斗历史默认保存 72h，支持多选/单条删除，并记录各经验小项与每小时收益；离线重连按战利品表补 HUD；可嵌入聊天栏右侧、拖动边界调整宽度并按宽度自动分栏；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
 // @match        https://fishidle.com/*
 // @match        https://*.fishidle.com/*
@@ -126,6 +126,8 @@
 //     删除按钮由粗体“删”字改为低调垃圾桶图标，悬停/选中时更明显。
 // 38) v5.11.3 修复单选勾选框不显示勾：点击后延迟到原生 click 默认动作结束再写 checked，
 //     避免部分浏览器在 preventDefault 后回滚勾选状态。
+// 39) v5.11.4 修复画中画置顶失败：命中率自定义 HTML 分区没有 rows，画中画改为读取 pipRows；
+//     同时防御 table.rows / section.rows 不是数组的情况。
 (function () {
   "use strict";
   const RS = "\x1e";
@@ -793,7 +795,7 @@
       dropHookTimer = null;
     }
   }, 30000);
-  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.11.3 · messagepack 协议 · HUD 面板 · 修复历史勾选）", location.href);
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.11.4 · messagepack 协议 · HUD 面板 · 修复画中画分区）", location.href);
   function emptyCombat(active) {
     return {
       active,
@@ -4247,9 +4249,19 @@
       ? `<div class="fi-hit-pmore">另有 ${summary.groups.length - 8} 种怪</div>`
       : "";
     const color = hitPctColor(summary.pct);
+    const pipRows = [
+      { label: "总命中", value: `${summary.pct}%（${summary.totalAttacks} 次）`, accent: true, accentColor: color },
+      ...summary.groups.slice(0, 3).map((g) => ({
+        label: g.name,
+        value: `${g.pct}%（${g.hits}/${g.attacks}）`,
+        accent: true,
+        accentColor: hitPctColor(g.pct),
+      })),
+    ];
     return {
       title: "命中率",
       html: `<div class="fi-hit-sum"><span>总命中</span><b style="color:${color}">${summary.pct}%</b><span>${summary.totalAttacks} 次</span></div>${rows}${extra}`,
+      pipRows,
     };
   }
   function lootSyncSection(now) {
@@ -5249,10 +5261,17 @@
       lines.push({ text: s.title, font: "10px system-ui", color: "rgba(223,230,240,.45)", gap: 8 });
       if (s.table) {
         lines.push({ tableHead: true });
-        for (const row of s.table.rows) lines.push({ tableRow: row });
+        const tableRows = Array.isArray(s.table.rows) ? s.table.rows : [];
+        for (const row of tableRows) lines.push({ tableRow: row });
         continue;
       }
-      for (const r of s.rows) {
+      // 命中率等自定义 HTML 分区没有 rows，画中画使用 pipRows 或跳过
+      const sectionRows = Array.isArray(s.rows)
+        ? s.rows
+        : Array.isArray(s.pipRows)
+          ? s.pipRows
+          : [];
+      for (const r of sectionRows) {
         if (r.sub) {
           lines.push({ text: r.sub, font: "10px system-ui", color: "rgba(223,230,240,.45)", gap: 4 });
           continue;
