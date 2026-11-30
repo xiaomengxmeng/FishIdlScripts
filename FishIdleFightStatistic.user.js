@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         FishIdle 战斗统计
 // @namespace    fishidle-market-tracker
-// @version      5.11.5
+// @version      5.11.7
 // @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币（只统计战斗掉落金币，交易行/邮件领取不计入）/按怪命中率/组队分块；战斗历史默认保存 72h，支持多选/单条删除，并记录各经验小项与每小时收益；离线重连按战利品表补 HUD；可嵌入聊天栏右侧、拖动边界调整宽度并按宽度自动分栏；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
-// @updateURL    https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdle%20%E6%88%98%E6%96%97%E7%BB%9F%E8%AE%A1.js
-// @downloadURL  https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdle%20%E6%88%98%E6%96%97%E7%BB%9F%E8%AE%A1.js
+// @updateURL    https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleFightStatistic.user.js
+// @downloadURL  https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleFightStatistic.user.js
+// @installURL   https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleFightStatistic.user.js
 // @supportURL   https://github.com/xiaomengxmeng/FishIdlScripts
 // @match        https://fishidle.com/*
 // @match        https://*.fishidle.com/*
@@ -132,6 +133,10 @@
 // 39) v5.11.4 修复画中画置顶失败：命中率自定义 HTML 分区没有 rows，画中画改为读取 pipRows；
 //     同时防御 table.rows / section.rows 不是数组的情况。
 // 40) v5.11.5 添加 GitHub raw 的 @updateURL / @downloadURL，后续提高版本号即可自动检查更新。
+// 41) v5.11.6 发布文件重命名为 FishIdle.user.js，支持 Tampermonkey 一键安装；
+//     @updateURL / @downloadURL / @installURL 同步指向新的 ASCII 文件名。
+// 42) v5.11.7 发布文件最终重命名为 FishIdleFightStatistic.user.js，
+//     更新地址同步改为新的 ASCII 文件名，便于一键安装与自动更新。
 (function () {
   "use strict";
   const RS = "\x1e";
@@ -799,7 +804,7 @@
       dropHookTimer = null;
     }
   }, 30000);
-  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.11.5 · messagepack 协议 · HUD 面板 · 自动更新）", location.href);
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.11.7 · messagepack 协议 · HUD 面板 · 一键安装）", location.href);
   function emptyCombat(active) {
     return {
       active,
