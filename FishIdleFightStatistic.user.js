@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 战斗统计
 // @namespace    fishidle-market-tracker
-// @version      5.11.7
-// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币（只统计战斗掉落金币，交易行/邮件领取不计入）/按怪命中率/组队分块；战斗历史默认保存 72h，支持多选/单条删除，并记录各经验小项与每小时收益；离线重连按战利品表补 HUD；可嵌入聊天栏右侧、拖动边界调整宽度并按宽度自动分栏；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常
+// @version      5.12.0
+// @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币（只统计战斗掉落金币，交易行/邮件领取不计入）/按怪命中率/组队分块；战斗历史默认保存 72h，支持多选/单条删除，并记录各经验小项与每小时收益；离线重连按战利品表补 HUD；可嵌入聊天栏右侧、拖动边界调整宽度并按宽度自动分栏；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常；内置内存回收上限
 // @updateURL    https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleFightStatistic.user.js
 // @downloadURL  https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleFightStatistic.user.js
 // @installURL   https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleFightStatistic.user.js
@@ -137,6 +137,13 @@
 //     @updateURL / @downloadURL / @installURL 同步指向新的 ASCII 文件名。
 // 42) v5.11.7 发布文件最终重命名为 FishIdleFightStatistic.user.js，
 //     更新地址同步改为新的 ASCII 文件名，便于一键安装与自动更新。
+// 43) v5.12.0 内存占用优化：
+//     ① 战斗结束/归档后释放时间线、去重 Map、命中率、经验明细等本场大对象；
+//     ② 战斗结束 10 分钟后整体重置上一场数据；历史每 60 秒清理过期记录；
+//     ③ 历史记录上限 2000→1000、单场掉落 300→150、时间线 500→300；
+//     ④ 战利品同步明细最多 80 项，并随战斗开始/结束释放；
+//     ⑤ 金币/技能书/超稀有/关注去重表增加硬上限，visibility 包装改用 WeakMap；
+//     ⑥ 聊天历史一次性载入也限制为每个频道最近 200 条。
 (function () {
   "use strict";
   const RS = "\x1e";
@@ -175,7 +182,8 @@
     })(),
     installed: false,
   };
-  const wrappedVis = new Map();
+  // v5.12.0：用 WeakMap 保存 visibility 包装器，避免游戏移除监听后仍被 Map 强引用
+  const wrappedVis = new WeakMap();
   function withSpoofedVisibility(fn) {
     const props = [["hidden", false], ["visibilityState", "visible"]];
     try {
@@ -601,9 +609,11 @@
   const HISTORY_LS = "fi-combat-history-v1";
   const HISTORY_VERSION = 1;
   const HISTORY_DEFAULT_HOURS = 72;
-  const HISTORY_MAX_RECORDS = 2000;
-  const HISTORY_MAX_DROPS = 300;
-  const HISTORY_MAX_TIMELINE = 500;
+  // v5.12.0：收紧历史内存上限。72h 内通常远达不到 1000 场；
+  // 单场只保留最近 150 条掉落时间线，避免长列表把 localStorage 和内存撑大。
+  const HISTORY_MAX_RECORDS = 1000;
+  const HISTORY_MAX_DROPS = 150;
+  const HISTORY_MAX_TIMELINE = 300;
   const HISTORY_RETENTION_OPTIONS = [24, 72, 168, 720];
   const historyState = {
     version: HISTORY_VERSION,
@@ -701,6 +711,10 @@
       .sort((a, b) => Number(a.endedAt) - Number(b.endedAt));
     if (records.length > HISTORY_MAX_RECORDS) records.splice(0, records.length - HISTORY_MAX_RECORDS);
     historyState.records = records;
+    const validIds = new Set(records.map(historyRecordId));
+    historySelection.forEach((id) => {
+      if (!validIds.has(id)) historySelection.delete(id);
+    });
     if (persist && records.length !== before) saveHistory();
   }
   function saveHistory() {
@@ -804,7 +818,7 @@
       dropHookTimer = null;
     }
   }, 30000);
-  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.11.7 · messagepack 协议 · HUD 面板 · 一键安装）", location.href);
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.12.0 · messagepack 协议 · HUD 面板 · 内存回收）", location.href);
   function emptyCombat(active) {
     return {
       active,
@@ -837,6 +851,24 @@
       endedElapsed: null, // v5.1.0：结束瞬间按游戏 startedAt 冻结的时长，用于“上一场”
       elapsedSec: 0, // v5.1.0：本轮有效时长缓存（combatRate 统一使用）
     };
+  }
+  // v5.12.0：战斗结束后只保留“上一场”摘要需要的字段，释放去重 Map、时间线、命中率等大对象。
+  function releaseCombatTransient() {
+    const c = state.combat;
+    if (!c || c.active) return;
+    if (Array.isArray(c.timeline)) c.timeline.length = 0;
+    c.timelineTruncated = false;
+    if (Array.isArray(c.watchRecent)) c.watchRecent.length = 0;
+    if (c.watchSeen instanceof Map) c.watchSeen.clear();
+    if (c.goldSeen instanceof Map) c.goldSeen.clear();
+    if (c.seenSeq instanceof Set) c.seenSeq.clear();
+    c.hitMonsters = {};
+    c.hitStats = {};
+    c.hitMonsterMeta = {};
+    c.hitMonsterDefByName = {};
+    c.xpSeen = {};
+    c.xpByType = {};
+    c.xpRemain = {};
   }
   // v4.4.0：文本帧（握手、以及万一游戏回退到 JSON 协议）与二进制帧（messagepack）都能解析
   function parseFrames(raw) {
@@ -1057,6 +1089,16 @@
     state.lastGold = amount;
     if (state.combat.active) renderCombatHud();
   }
+  // v5.12.0：去重表在短时间大量事件时也要有硬上限，避免只在“超过 10 秒”后才清理。
+  function trimMapToSize(map, max) {
+    if (!(map instanceof Map) || map.size <= max) return;
+    const extra = map.size - max;
+    let removed = 0;
+    for (const key of map.keys()) {
+      if (removed++ >= extra) break;
+      map.delete(key);
+    }
+  }
   function claimGoldEvent(entry, idx, amount, targetId) {
     const now = Date.now();
     const seen = state.combat.goldSeen;
@@ -1078,6 +1120,7 @@
     if (map.size > 200) {
       for (const [k, at] of map) if (now - at > 10000) map.delete(k);
     }
+    trimMapToSize(map, 300);
     return true;
   }
   function ingestGoldEvent(entry, idx) {
@@ -1266,7 +1309,7 @@
       return;
     }
     if (pendingHistoryRecord) flushHistoryRecord();
-    lootSyncState.visible = false;
+    resetLootSyncState();
     state.combat = emptyCombat(true);
     state.combat.resetAt = Date.now(); // v5.1.0：本轮统计起点，避免游戏 combatState 尚未刷新时用旧 startedAt 算秒伤
     state.potions.watch = {};
@@ -1401,6 +1444,7 @@
     pruneHistory(Date.now(), false);
     saveHistory();
     refreshHistoryUi();
+    releaseCombatTransient();
   }
   function queueHistoryArchive(reason) {
     if (pendingHistoryRecord) flushHistoryRecord();
@@ -1434,8 +1478,13 @@
         : null;
     state.combat.active = false;
     state.combat.endedAt = endedAt; // v5.0.0：记录结束时间，HUD 面板展示“上一场”
-    lootSyncState.visible = false; // v5.8.1：战斗结束后自动隐藏战利品表
+    resetLootSyncState(); // v5.8.1：战斗结束后自动隐藏战利品表；v5.12.0 同时释放积攒的战利品项
     queueHistoryArchive(reason);
+    // 归档延迟窗口结束后释放本场大对象；若已经开下一场则跳过
+    const stoppedCombat = state.combat;
+    setTimeout(() => {
+      if (state.combat === stoppedCombat && !state.combat.active) releaseCombatTransient();
+    }, 1200);
     const hud = document.getElementById("fi-combat-hud");
     if (hud) paintIdleHud(hud);
     document.getElementById("fi-hit-rate")?.remove();
@@ -1448,7 +1497,7 @@
     if (!state.combat.active) return;
     const prevFighters = state.combat.fighters;
     const prevOrder = state.combat.order.slice();
-    lootSyncState.visible = false;
+    resetLootSyncState();
     state.combat = emptyCombat(true);
     state.combat.resetAt = Date.now();
     resetBookSession(); // v5.4.0：重置统计同时清空本场技能书计数
@@ -2174,6 +2223,7 @@
     if (seen.size > 200) {
       for (const [k, at] of seen) if (now - at > 10000) seen.delete(k);
     }
+    trimMapToSize(seen, 400);
     return true;
   }
   function pushTimeline(entry) {
@@ -2198,6 +2248,7 @@
     if (map.size > 200) {
       for (const [k, at] of map) if (now - at > 10000) map.delete(k);
     }
+    trimMapToSize(map, 400);
     return true;
   }
   function noteWatchDrop(drop, opts = {}) {
@@ -2380,6 +2431,7 @@
     if (seen.size > 200) {
       for (const [k, at] of seen) if (now - at > 10000) seen.delete(k);
     }
+    trimMapToSize(seen, 400);
     return true;
   }
   function noteRareDrop(drop, opts = {}) {
@@ -2489,8 +2541,18 @@
     });
   }
   // ---- v5.8.0：离线重连战利品表同步 ----
+  const LOOT_SYNC_MAX_ITEMS = 80;
   const lootSyncState = { at: 0, books: 0, rares: 0, watch: 0, items: [], source: "", visible: false };
   const recentDropSeen = new Map();
+  function resetLootSyncState() {
+    lootSyncState.at = 0;
+    lootSyncState.books = 0;
+    lootSyncState.rares = 0;
+    lootSyncState.watch = 0;
+    lootSyncState.items = [];
+    lootSyncState.source = "";
+    lootSyncState.visible = false;
+  }
   let lastOnlineState = null;
   let onlineLootSyncPending = false;
   let lootSyncBusy = false;
@@ -2597,6 +2659,9 @@
     if (!rec) {
       rec = { key, itemId: entry.itemId, name: entry.name, qty: 0, kind: entry.kind };
       lootSyncState.items.push(rec);
+      if (lootSyncState.items.length > LOOT_SYNC_MAX_ITEMS) {
+        lootSyncState.items.splice(0, lootSyncState.items.length - LOOT_SYNC_MAX_ITEMS);
+      }
     }
     rec.qty += entry.qty;
     if (entry.kind !== "item") rec.kind = entry.kind;
@@ -2759,7 +2824,7 @@
       const key = enc != null ? `${enc}:${arg.seq}` : arg.seq;
       if (state.combat.seenSeq.has(key)) return;
       state.combat.seenSeq.add(key);
-      if (state.combat.seenSeq.size > 4000) state.combat.seenSeq.clear();
+      if (state.combat.seenSeq.size > 2500) state.combat.seenSeq.clear();
     }
     if (!state.combat.active) startCombatMeter();
     syncPlayersFromArg(arg);
@@ -3104,7 +3169,7 @@
     const channel = chatChannelOf(arg);
     const list = arg.messages || arg.Messages || [];
     state.chat[channel] = Array.isArray(list)
-      ? list.map(normalizeChatMessage).filter(Boolean)
+      ? list.map(normalizeChatMessage).filter(Boolean).slice(-200)
       : [];
   }
   function ingestChatMessage(arg) {
@@ -6204,6 +6269,25 @@
     applyPanelPos({ x: rect.left, y: rect.top });
   });
 
+  let lastHistoryPruneAt = Date.now();
+  function maybePruneHistory(now) {
+    if (now - lastHistoryPruneAt < 60000) return;
+    lastHistoryPruneAt = now;
+    const before = historyState.records.length;
+    pruneHistory(now, false);
+    if (historyState.records.length !== before) {
+      saveHistory();
+      refreshHistoryUi();
+    }
+  }
+  function maybeResetIdleCombat(now) {
+    const c = state.combat;
+    if (!c?.active && c?.endedAt && now - c.endedAt > 600000) {
+      state.combat = emptyCombat(false);
+      releaseCombatTransient();
+    }
+    if (lootSyncState.at && now - lootSyncState.at > 600000) resetLootSyncState();
+  }
   window.addEventListener("online", () => {
     onlineLootSyncPending = true;
   });
@@ -6218,7 +6302,10 @@
 
   setInterval(() => {
     if (!document.body) return;
+    const sweepNow = Date.now();
     checkLootReconnect();
+    maybePruneHistory(sweepNow);
+    maybeResetIdleCombat(sweepNow);
     if (state.combat.active && gameInCombatUi() === false) stopCombatMeter("界面结束");
     if (state.combat.active) {
       scrapeCombatPotionQty();
