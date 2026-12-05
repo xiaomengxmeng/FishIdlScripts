@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name         FishIdle HUD
 // @namespace    fishidle-plugin
-// @version      1.0.0
-// @description  fishidle.com 辅助面板：队列倒计时、升级预估、死亡告警、收藏、发育计算器。
+// @version      1.1.8.20261130
+// @description  fishidle.com 辅助面板：队列倒计时、升级预估（采集/炼金直算）、战斗监控（分均金币/药剂提醒）、生活药剂监控、死亡告警、收藏、对话框与卡片增强、发育计算器、渔舍计算器。
+// @author      jojo
 // @match        https://fishidle.com/game/*
 // @run-at       document-start
 // @grant        none
@@ -12,7 +13,7 @@
 
 (() => {
   "use strict";
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.8.20261130";
   if (window.__FISHIDLE_HUD__) return;
   window.__FISHIDLE_HUD__ = true;
 
@@ -30,8 +31,9 @@
     for (const [k, v] of JSON.parse(localStorage.getItem(CRAFT_XP_LS) || "[]")) craftXp.set(k, v);
   } catch {}
   function persistCraftXp() {
-    try { localStorage.setItem(CRAFT_XP_LS, JSON.stringify([...craftXp])); } catch {}
+    try { localStorage.setItem(CRAFT_XP_LS, JSON.stringify([...craftXp].map(([k, v]) => [k, { ...v, per: undefined, tick: undefined }]))); } catch {}
   }
+  let alchemyPrev = null;
   const GATHER_XP_LS = "fishidle-hud.gatherXp";
   const gatherXp = new Map();
   try {
@@ -49,13 +51,12 @@
     const pen = Math.max(1 / (1 + over * GATHER_CFG.slope) ** GATHER_CFG.exp, GATHER_CFG.minPen);
     return Math.max(1, Math.round(base * pen));
   }
+  const gatherBase = (tier) => GATHER_CFG.minIv * (GATHER_CFG.maxIv / GATHER_CFG.minIv) ** ((Math.max(1, Math.min(tier ?? 1, 7)) - 1) / 6);
+  const levelSpeed = (level) => GATHER_CFG.maxLv <= 1 ? GATHER_CFG.maxSpd
+    : 1 + Math.max(0, Math.min(1, (level - 1) / (GATHER_CFG.maxLv - 1))) * (GATHER_CFG.maxSpd - 1);
   function gatherInterval(tier, level, toolTier) {
-    const t = (Math.max(1, Math.min(tier ?? 1, 7)) - 1) / 6;
-    const base = GATHER_CFG.minIv * (GATHER_CFG.maxIv / GATHER_CFG.minIv) ** t;
-    const spd = GATHER_CFG.maxLv <= 1 ? GATHER_CFG.maxSpd
-      : 1 + Math.max(0, Math.min(1, (level - 1) / (GATHER_CFG.maxLv - 1))) * (GATHER_CFG.maxSpd - 1);
     const tool = toolTier <= 0 ? 1 : toolTier === 8 ? 1.6 : 1 + toolTier * GATHER_CFG.toolSpd;
-    return Math.round((base / spd / tool) * 10) / 10;
+    return Math.round((gatherBase(tier) / levelSpeed(level) / tool) * 10) / 10;
   }
   const gatherToolTier = (g, st) =>
     (g?.equippedTools ?? []).find((t) => t.gatheringSkill === st && t.toolId != null)?.toolTier ?? 0;
@@ -101,7 +102,15 @@
         g.applyAlchemyTick = function (p) {
           try {
             const rec = parseCraftTick(p, isAlchemyActivity(g.currentActivity) ? "Alchemy" : null);
-            if (rec) { craftXp.set(rec.prof, rec); persistCraftXp(); }
+            if (rec) {
+              const aid = g.currentActivity?.alchemyItemId ?? null;
+              if (alchemyPrev && alchemyPrev.aid === aid && rec.xp > alchemyPrev.xp && rec.at > alchemyPrev.at) {
+                rec.per = rec.xp - alchemyPrev.xp;
+                rec.tick = Math.round((rec.at - alchemyPrev.at) / 100) / 10;
+              }
+              alchemyPrev = { aid, xp: rec.xp, at: rec.at };
+              craftXp.set(rec.prof, rec); persistCraftXp();
+            }
           } catch {}
           return origAl.apply(this, arguments);
         };
@@ -174,6 +183,85 @@
       short: Number.isFinite(planned) && possible < planned,
       eta: actual * timePerCraft };
   }
+  const TIER_COST_MUL = [1, 2.2, 4.2, 7.5, 13, 21, 33, 50];
+  const TOOL_ENH_STEPS = [[5, .01], [10, .01], [15, .02], [20, .03]];
+  function toolEnhMul(enh) {
+    if (!(enh > 0)) return 1;
+    const t = Math.min(enh, 20);
+    let m = 1 + .02 * t;
+    for (const [lv, b] of TOOL_ENH_STEPS) if (t >= lv) m += b;
+    return m;
+  }
+  function alchInventory(g) {
+    const qty = new Map(), tier = new Map();
+    for (const it of g?.inventory ?? []) {
+      qty.set(it.itemId, (qty.get(it.itemId) ?? 0) + (it.quantity ?? 0));
+      if (!tier.has(it.itemId)) tier.set(it.itemId, it.tier ?? 1);
+    }
+    const tool = (g?.equippedCraftingTools ?? []).find((t) => t.profession === "Alchemy" && t.toolId != null);
+    const gold = goldOf(g);
+    return { qty, tier, lv: g?.craftingSkillLevels?.Alchemy?.level ?? 1, tool: tool?.toolTier ?? 0,
+      toolEnh: tool?.enhancementLevel ?? 0, gold: Number.isFinite(gold) ? gold : null };
+  }
+  const alchGoldCost = (op, tier) => {
+    const k = op === "Disenchant" ? 30 : op === "Transform" ? 50 : 0;
+    return k ? Math.round(k * (TIER_COST_MUL[Math.min(7, Math.max(1, tier ?? 1)) - 1] ?? 1)) : 0;
+  };
+  function alchStock(e, a) {
+    const items = e.alchemyBatch?.items?.length
+      ? e.alchemyBatch.items.map((it) => ({ id: it.itemId, left: Math.max(0, (it.count ?? 0) - (it.done ?? 0)) }))
+      : e.alchemyItemId != null ? [{ id: e.alchemyItemId, left: Infinity }] : [];
+    let byItems = 0, byGold = 0, gold = a.gold;
+    for (const it of items) {
+      const n = Math.min(it.left, a.qty.get(it.id) ?? 0), cost = alchGoldCost(e.alchemyOperationType, a.tier.get(it.id));
+      const g = cost > 0 && gold != null ? Math.min(n, Math.floor(gold / cost)) : n;
+      byItems += n; byGold += g;
+      if (gold != null) gold -= g * cost;
+    }
+    return { possible: byGold, planned: items.reduce((s, it) => s + it.left, 0), label: byGold < byItems ? "缺金币" : "缺料" };
+  }
+  function alchTickEst(a, itemId) {
+    const bonus = (a.tool === 8 ? 0.6 : a.tool * GATHER_CFG.toolSpd) * toolEnhMul(a.toolEnh);
+    return Math.round(gatherBase(a.tier.get(itemId)) * 100) / 100 / levelSpeed(a.lv) / Math.max(1 + bonus, 0.01);
+  }
+  function alchQueueEta(e, ctx) {
+    const a = ctx.alch;
+    if (!a || e.alchemyBatch || !Number.isFinite(e.remainingCount) || e.remainingCount <= 0) return null;
+    const st = alchStock(e, a);
+    return { sec: Math.min(e.remainingCount, st.possible) * alchTickEst(a, e.alchemyItemId), est: true,
+      short: st.possible < e.remainingCount, shortLabel: st.label, possible: st.possible, need: e.remainingCount };
+  }
+  function computeAlchCtx(cur, ctx) {
+    if (!isAlchemyActivity(cur) || !ctx.alch) return null;
+    const stock = alchStock(cur, ctx.alch);
+    const plannedRaw = Number.isFinite(cur.remainingTicks) ? cur.remainingTicks
+      : Number.isFinite(cur.remainingCount) ? cur.remainingCount : null;
+    const planned = Math.min(plannedRaw > 0 ? plannedRaw : Infinity, stock.planned);
+    const actual = Math.max(0, Math.min(planned, stock.possible));
+    const t = Number.isFinite(cur.tickIntervalSeconds) && cur.tickIntervalSeconds > 0 ? cur.tickIntervalSeconds
+      : alchTickEst(ctx.alch, cur.alchemyItemId);
+    if (!(t > 0)) return null;
+    const sec = actual === cur.remainingTicks ? tickEta(cur, ctx)?.sec : null;
+    return { t, actual, planned, short: actual === 0 || (Number.isFinite(planned) && actual < planned), label: stock.label,
+      est: sec == null, eta: sec ?? actual * t };
+  }
+  const alchRemain = (c) => c.planned === Infinity ? `${c.actual} 次（∞，料尽为止）`
+    : c.short ? `${c.actual}/${c.planned} 次` : `${c.actual} 次`;
+  function gatherDirectRate(g, cur) {
+    if (!cur || cur.skillType == null || (cur.resourceId == null && cur.locationId == null)) return null;
+    const st = cur.skillType;
+    const gx = cur.resourceId != null ? gatherXp.get(st + "|" + cur.resourceId) : null;
+    let res = (g?.resources ?? []).find((r) => r.id === cur.resourceId) ?? null;
+    if (!res && cur.locationId != null)
+      res = (g?.resources ?? []).filter((r) => r.locationId === cur.locationId)
+        .sort((a, b) => (a.tier ?? 1) - (b.tier ?? 1))[0] ?? null;
+    const level = (g?.skills ?? []).find((s) => s.skillType === st)?.level ?? 1;
+    const per = gx?.per > 0 ? gx.per : res ? gatherXpPer(res.tier, level) : null;
+    const t = Number.isFinite(cur.tickIntervalSeconds) && cur.tickIntervalSeconds > 0 ? cur.tickIntervalSeconds
+      : gx?.tick > 0 ? gx.tick
+      : res ? gatherInterval(res.tier, level, gatherToolTier(g, st)) : null;
+    return per > 0 && t > 0 ? { ty: st, xpPerSec: per / t } : null;
+  }
   const fmtDur = (sec) => {
     if (!Number.isFinite(sec) || sec < 0) return "—";
     sec = Math.round(sec);
@@ -203,7 +291,8 @@
     if (e.remainingCount === 0) return { inf: true };
     if (e.remainingCount == null && e.remainingTicks == null) return { inf: true };
     if (e.type === "Combat") return null;
-    if (isEnhancementActivity(e) || isAlchemyActivity(e)) return null;
+    if (isEnhancementActivity(e)) return null;
+    if (isAlchemyActivity(e)) return alchQueueEta(e, ctx);
 
     if (e.type === "Crafting" && e.craftingRecipeId != null) {
       const r = ctx.recipes.get(e.craftingRecipeId);
@@ -231,7 +320,7 @@
     if (!eta) return "—";
     if (eta.inf) return "∞";
     const txt = withClock ? fmtClock(eta.sec) : fmtDur(eta.sec);
-    if (eta.short) return `缺料（${eta.possible ?? 0}/${eta.need ?? "?"}）`;
+    if (eta.short) return `${eta.shortLabel ?? "缺料"}（${eta.possible ?? 0}/${eta.need ?? "?"}）`;
     return (eta.est ? "≈ " : "") + txt;
   };
 
@@ -267,16 +356,279 @@
   };
   const zh = (t) => SKILL_ZH[t] ?? t;
 
-  function computeAlert(g, nowMs) {
+  function sessionOf(kind, s, cb) {
+    const raw = s.startedAt ?? s.encounterId;
+    if (raw == null || raw === "") { cb.key = null; return; }
+    const t = raw instanceof Date ? raw.getTime() : Date.parse(raw);
+    cb.key = Number.isFinite(t) ? `${kind}:${t}` : `${kind}:${raw}`;
+  }
+  function combatOf(g) {
+    const party = getPiniaStore("party");
+    const pcs = party?.combatState;
+    const who = getPiniaStore("character")?.activeCharacter?.id ?? null;
+    if (pcs) {
+      const cb = { party: true, state: pcs, who,
+        zone: (g?.combatZones ?? []).find((z) => z.id === pcs.zoneId)
+          ?? (party.dungeonCatalog ?? []).find((z) => z.id === pcs.zoneId),
+        me: (pcs.players ?? []).find((p) => p.characterId === who) ?? null };
+      sessionOf("party", pcs, cb);
+      return cb;
+    }
     const cs = g?.combatState;
     if (!cs) return null;
-    const hp = cs.player?.currentHp ?? cs.currentHp;
-    const du = cs.deadUntil ? new Date(cs.deadUntil).getTime() : null;
-    if ((Number.isFinite(hp) && hp <= 0) || (du != null && du > nowMs))
-      return { reviveIn: du != null ? Math.max(0, (du - nowMs) / 1000) : null };
+    const cb = { party: false, state: cs, who, me: cs.player ?? null,
+      zone: (g.combatZones ?? []).find((z) => z.id === cs.zoneId) };
+    sessionOf("solo", cs, cb);
+    return cb;
+  }
+  const combatTitle = (cb) => cb.party
+    ? `⚔ 组队·${cb.zone?.name ?? (cb.state.zoneName || "战斗中")}（${cb.state.killCount != null
+      ? `击杀 ${cb.state.killCount}` : cb.state.waveNumber != null ? `波次 ${cb.state.waveNumber}` : "进行中"}）`
+    : `⚔ ${cb.zone?.name ?? "战斗中"}（击杀 ${cb.state.killCount ?? 0}）`;
+  function computeAlert(g, nowMs) {
+    const cb = combatOf(g);
+    if (!cb) return null;
+    const hp = cb.me?.currentHp ?? cb.state.currentHp;
+    const duRaw = cb.me?.deadUntil ?? cb.state.deadUntil;
+    const du = duRaw ? new Date(duRaw).getTime() : null;
+    if ((Number.isFinite(hp) && hp <= 0) || (du != null && du > nowMs) || cb.me?.isDead === true)
+      return { reviveIn: du != null ? Math.max(0, (du - nowMs) / 1000) : null, party: cb.party };
     return null;
   }
 
+  const POTION_KEEP = 8;
+  const POTION_STAT_LS = "fishidle-hud.potionStat";
+  const POTION_LOW_LS = "fishidle-hud.potionLow";
+  const GOLD_WARMUP_MS = 30_000;
+  const potionLowOf = (v) => (Number.isFinite(v) ? Math.min(1440, Math.max(0, Math.round(v))) : 10);
+  let potionLowMin = 10;
+  try { potionLowMin = potionLowOf(+(localStorage.getItem(POTION_LOW_LS) ?? 10)); } catch {}
+  const potionStat = new Map();
+  try {
+    for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(POTION_STAT_LS) || "{}")))
+      if (v && Number.isFinite(v.interval) && v.interval >= 0) potionStat.set(+k, { name: String(v.name ?? ""), interval: v.interval });
+  } catch {}
+  const persistPotionStat = () => { try { localStorage.setItem(POTION_STAT_LS, JSON.stringify(Object.fromEntries(potionStat))); } catch {} };
+  const combatRun = { key: null, loot: 0, activeMs: 0, potions: null, uses: new Map() };
+  const goldOf = (g) => (g.currencies ?? []).find((c) => c.currencyType === "Gold")?.amount ?? null;
+  const fixed1 = (x) => x.toFixed(1).replace(/\.0$/, "");
+  const fmtCompact = (n) => n >= 1e9 ? fixed1(n / 1e9) + "B" : n >= 1e6 ? fixed1(n / 1e6) + "M"
+    : n >= 1e4 ? fixed1(n / 1e3) + "K" : String(Math.round(n));
+
+  function stepCombatRun(g, cb, now) {
+    const r = combatRun;
+    if (!cb) return;
+    if (cb.key !== r.key) {
+      r.activeMs = 0; r.loot = 0; r.key = cb.key; r.uses.clear(); r.potions = null;
+    }
+    r.loot = Number(cb.state.lootGold) || 0;
+    const startedRaw = cb.state.startedAt;
+    const started = startedRaw instanceof Date ? startedRaw.getTime() : (startedRaw ? Date.parse(startedRaw) : NaN);
+    if (Number.isFinite(started)) r.activeMs = Math.max(0, now - started);
+    const pots = new Map();
+    for (const it of g.inventory ?? []) if (/^Potion/.test(it.category ?? "") && Number.isFinite(it.quantity))
+      pots.set(it.itemId, (pots.get(it.itemId) ?? 0) + it.quantity);
+    if (r.potions) for (const [id, prev] of r.potions)
+      if ((pots.get(id) ?? 0) === prev - 1) notePotionUse(id, g.inventory, now);
+    r.potions = pots;
+  }
+  function notePotionUse(id, inventory, now, uses = combatRun.uses, ema = true) {
+    let times = uses.get(id);
+    if (!times) uses.set(id, times = []);
+    if (times.at(-1) === now) return;
+    times.push(now);
+    if (times.length > POTION_KEEP) times.shift();
+    const st = potionStat.get(id) ?? potionStat.set(id, { name: "", interval: 0 }).get(id);
+    if (!st.name) st.name = (inventory ?? []).find((it) => it.itemId === id)?.name ?? `#${id}`;
+    if (!ema || times.length < 2) { persistPotionStat(); return; }
+    const fresh = (times.at(-1) - times[0]) / (times.length - 1) / 1000;
+    st.interval = st.interval > 0 ? st.interval * 0.6 + fresh * 0.4 : fresh;
+    persistPotionStat();
+  }
+  function combatMonitorRows() {
+    const r = combatRun, rows = [];
+    const warm = r.activeMs >= GOLD_WARMUP_MS;
+    rows.push({ label: "分均金币", value: `${warm ? fmtCompact(r.loot / (r.activeMs / 60000)) + "/分" : "统计中…"} · 本场 +${fmtCompact(r.loot)}`, accent: warm });
+    for (const [id, times] of r.uses) {
+      const qty = r.potions?.get(id) ?? 0, st = potionStat.get(id);
+      const fresh = times.length >= 2 && times.at(-1) > times[0] ? (times.at(-1) - times[0]) / (times.length - 1) / 1000 : null;
+      const interval = fresh ?? (st.interval > 0 ? st.interval : null), eta = qty * interval;
+      if (qty > 0 && interval == null) continue;
+      rows.push({ label: st.name, value: qty <= 0 ? "已耗尽" : `余 ${qty} · 耗尽 ${fmtDur(eta)}${fresh == null ? "（估）" : ""}`,
+        accent: qty <= 0 || (interval != null && eta < potionLowMin * 60), accentColor: qty <= 0 ? "#f87171" : "#e8b45a" });
+    }
+    return rows;
+  }
+
+  const LIFE_POTION_DEFAULT_SEC = 300;
+  const lifePotions = { act: null, potions: null, uses: new Map() };
+  const potionSlots = { hub: null, tried: false, askedAt: 0, prof: null, slots: null };
+  function lifeProfessionOf(cur) {
+    if (!cur) return null;
+    if (isAlchemyActivity(cur)) return "Alchemy";
+    return cur.craftingProfession ?? cur.skillType ?? null;
+  }
+  const normSlotList = (d) => {
+    const ms = (v) => { const t = v instanceof Date ? v.getTime() : Date.parse(v ?? ""); return Number.isFinite(t) ? t : null; };
+    const arr = Array.isArray(d) ? d : Array.isArray(d?.slots) ? d.slots : Array.isArray(d?.items) ? d.items : null;
+    return arr ? arr.filter((s) => s?.itemId != null).map((s) => ({ itemId: s.itemId, name: s.itemName ?? s.name ?? null,
+      effectDuration: Number(s.effectDuration) > 0 ? Number(s.effectDuration) : null,
+      startedAtMs: ms(s.currentPotionStartedAt),
+      qty: Number.isFinite(+s.inventoryQuantity) ? +s.inventoryQuantity : null })) : null;
+  };
+  function potionHubTap() {
+    if (potionSlots.tried) return;
+    potionSlots.tried = true;
+    hubClientWith(["getLifePotionSlots"], (hub) => { potionSlots.hub = hub; });
+  }
+  function potionSlotsAsk(prof) {
+    potionHubTap();
+    if (!potionSlots.hub || !prof) return;
+    if (potionSlots.prof !== prof) { potionSlots.prof = prof; potionSlots.slots = null; }
+    const since = Date.now() - potionSlots.askedAt;
+    if (potionSlots.slots != null ? since < 60000 : since < 15000) return;
+    potionSlots.askedAt = Date.now();
+    try { Promise.resolve(potionSlots.hub.getLifePotionSlots(prof)).then((d) => {
+      const s = normSlotList(d); if (s) applySlotUpdate(s);
+    }).catch(() => {}); } catch {}
+  }
+  function applySlotUpdate(slots) {
+    const prev = potionSlots.slots;
+    potionSlots.slots = slots;
+    if (!lifePotions.act) return;
+    for (const s of slots) {
+      if (s.startedAtMs == null) continue;
+      const before = prev?.find((p) => p.itemId === s.itemId);
+      if (before?.startedAtMs != null && s.startedAtMs > before.startedAtMs)
+        notePotionUse(s.itemId, getGameStore()?.inventory ?? [], s.startedAtMs, lifePotions.uses, false);
+    }
+  }
+  function stepLifePotions(g, cb, now) {
+    const cur = cb ? null : g.currentActivity;
+    const active = cur && !isEnhancementActivity(cur);
+    if (!active) { lifePotions.act = null; lifePotions.potions = null; lifePotions.uses.clear(); return; }
+    if (lifePotions.act !== cur) { lifePotions.act = cur; lifePotions.potions = null; lifePotions.uses.clear(); }
+    potionSlotsAsk(lifeProfessionOf(cur));
+    const slots = potionSlots.slots;
+    const watch = slots ? new Set(slots.map((s) => s.itemId)) : null;
+    const snap = new Map();
+    for (const it of g.inventory ?? []) {
+      const tracked = watch ? watch.has(it.itemId) : /^Potion/.test(it.category ?? "");
+      if (tracked && Number.isFinite(it.quantity)) snap.set(it.itemId, (snap.get(it.itemId) ?? 0) + it.quantity);
+    }
+    if (lifePotions.potions) for (const [id, prev] of lifePotions.potions)
+      if ((snap.get(id) ?? 0) === prev - 1) notePotionUse(id, g.inventory, now, lifePotions.uses);
+    lifePotions.potions = snap;
+  }
+  function lifePotionRows(g, now) {
+    if (!lifePotions.act) return [];
+    const inv = g.inventory ?? [], rows = [];
+    const nameOf = (id) => potionStat.get(id)?.name || inv.find((it) => it.itemId === id)?.name || `#${id}`;
+    const durOf = new Map((potionSlots.slots ?? []).filter((s) => s.effectDuration > 0).map((s) => [s.itemId, s.effectDuration]));
+    const slotQty = new Map((potionSlots.slots ?? []).filter((s) => s.qty != null).map((s) => [s.itemId, s.qty]));
+    const qtyOf = (id) => slotQty.get(id) ?? lifePotions.potions?.get(id) ?? 0;
+    const rowOf = (id, interval, fresh) => {
+      const st = potionStat.get(id);
+      const serverDur = durOf.get(id) != null;
+      const iv = durOf.get(id) ?? (interval ?? (st?.interval > 0 ? st.interval : null)) ?? LIFE_POTION_DEFAULT_SEC;
+      const qty = qtyOf(id), eta = qty * iv, est = !serverDur && interval == null;
+      return { label: nameOf(id), value: qty <= 0 ? "已耗尽" : `余 ${qty} · 耗尽 ${fmtDur(eta)}${est ? "（估）" : ""}`,
+        accent: qty <= 0 || eta < potionLowMin * 60, accentColor: qty <= 0 ? "#f87171" : "#e8b45a" };
+    };
+    for (const [id, times] of lifePotions.uses) {
+      const fresh = times.length >= 2 && times.at(-1) > times[0] ? (times.at(-1) - times[0]) / (times.length - 1) / 1000 : null;
+      rows.push(rowOf(id, fresh, fresh));
+    }
+    for (const s of potionSlots.slots ?? []) {
+      if (lifePotions.uses.has(s.itemId) || qtyOf(s.itemId) <= 0) continue;
+      const dur = s.effectDuration ?? LIFE_POTION_DEFAULT_SEC;
+      const started = s.startedAtMs != null ? Math.max(0, dur - (now - s.startedAtMs) / 1000) : dur;
+      const qty = qtyOf(s.itemId);
+      const eta = started + Math.max(0, qty - 1) * dur;
+      rows.push({ label: nameOf(s.itemId), value: `余 ${qty} · 耗尽 ≈ ${fmtDur(eta)}`,
+        accent: eta < potionLowMin * 60, accentColor: "#e8b45a" });
+    }
+    return rows;
+  }
+
+  const lodgeCalc = { hub: null, tried: false, state: null, rows: [] };
+  function hubClientWith(methods, use) {
+    try {
+      const url = [...new Set(performance.getEntriesByType("resource").map((e) => e.name))]
+        .find((u) => /\/hubManager-[A-Za-z0-9_-]+\.js$/.test(u));
+      if (!url) return;
+      import(url).then((mod) => {
+        const hub = Object.values(mod).find((m) => m && methods.every((k) => typeof m[k] === "function"));
+        if (hub) use(hub);
+      }).catch(() => {});
+    } catch {}
+  }
+  function lodgeTap() {
+    if (lodgeCalc.tried) return;
+    lodgeCalc.tried = true;
+    hubClientWith(["getLodgeState", "onLodgeState"], (hub) => {
+      lodgeCalc.hub = hub;
+      hub.onLodgeState((state) => { lodgeCalc.state = state; renderLodgeGaps(); });
+    });
+  }
+  function lodgeAsk() {
+    if (lodgeCalc.hub && !lodgeCalc.asked) { lodgeCalc.asked = true; try { lodgeCalc.hub.getLodgeState(); } catch {} }
+  }
+  const lodgeNum = (s) => { const m = String(s).match(/([\d.]+)([KMB])?/); return m ? Math.round(Number(m[1]) * ({ K: 1e3, M: 1e6, B: 1e9 }[m[2]] ?? 1)) : NaN; };
+  function lodgeRows() {
+    const rows = [...document.querySelectorAll(".lodge-panel .block-costs .cost-row")];
+    if (!rows.length) return null;
+    lodgeTap(); lodgeAsk();
+    const st = lodgeCalc.state;
+    let pack = null;
+    if (st) {
+      const facility = document.querySelector(".lodge-content .block--facility")
+        ? [...document.querySelectorAll(".lodge-panel button.side-card--facility.active")]
+          .flatMap((c) => [...c.querySelectorAll("use")].map((u) => u.getAttribute("xlink:href") ?? u.getAttribute("href") ?? ""))
+          .map((h) => h.match(/(?:svg-icon:|#icon-)([A-Za-z]+)/i)?.[1]?.toLowerCase() ?? null)
+          .find(Boolean) : null;
+      const isFacility = (f) => {
+        if (!facility) return false;
+        const t = String(f.facilityType ?? "").toLowerCase().replace(/^lodge/, "");
+        return t === facility || (t && (t.includes(facility) || facility.includes(t)));
+      };
+      if (!facility && st.nextLodgeUpgrade) pack = st.nextLodgeUpgrade;
+      else for (const f of [...(st.facilities ?? []), ...(st.buildableFacilities ?? [])])
+        if (isFacility(f) && f.nextUpgrade) { pack = f.nextUpgrade; break; }
+    }
+    const gold = goldOf(getGameStore());
+    const inv = new Map();
+    for (const it of getGameStore()?.inventory ?? []) if ((it.enhancementLevel ?? 0) === 0) inv.set(it.itemId, (inv.get(it.itemId) ?? 0) + (it.quantity ?? 0));
+    return rows.map((row, i) => {
+      const num = (s) => { const m = String(s).match(/([\d.]+)([KMB])?/); return m ? Math.round(Number(m[1]) * ({ K: 1e3, M: 1e6, B: 1e9 }[m[2]] ?? 1)) : NaN; };
+      const [dep, req] = (row.querySelector(".cost-progress")?.textContent ?? "").split("/").map((x) => num(x));
+      const owned = num((row.querySelector(".cost-owned")?.textContent ?? "").replace(/[^\d.KMB]/g, ""));
+      const mat = pack?.materials?.[i - 1];
+      const exact = i > 0 && mat ? { req: mat.required, dep: mat.deposited, owned: inv.get(mat.itemId) ?? 0 }
+        : i === 0 ? { req: pack?.goldCost, dep: pack?.goldDeposited, owned: gold } : null;
+      const use = (exact, dom) => (Number.isFinite(exact) ? exact : Number.isFinite(dom) ? dom : NaN);
+      const required = use(exact?.req, req), deposited = use(exact?.dep, dep);
+      const own = i === 0 ? (Number.isFinite(gold) ? gold : owned) : use(exact?.owned, owned);
+      return { name: (row.querySelector(".cost-name")?.textContent ?? "").trim(),
+        gap: Math.max(0, Math.round(required - deposited - own) || 0),
+        approx: !Number.isFinite(required) || !Number.isFinite(deposited), itemId: mat?.itemId ?? null };
+    });
+  }
+  function renderLodgeGaps() {
+    if (!modules.lodge) return;
+    const rows = document.querySelectorAll(".lodge-panel .block-costs .cost-row");
+    if (!rows.length) return;
+    lodgeCalc.rows = lodgeRows() ?? [];
+    lodgeAsk();
+    rows.forEach((row, i) => {
+      const info = lodgeCalc.rows[i], meta = row.querySelector(".cost-meta");
+      if (!info || !meta) return;
+      let el = meta.querySelector(".fh-lodge-gap");
+      if (!el) { el = document.createElement("span"); el.className = "fh-lodge-gap"; el.style.cssText = "font-weight:700;white-space:nowrap;"; meta.appendChild(el); }
+      el.textContent = info.gap > 0 ? `还差 ${info.approx ? "≈" : ""}${fmtCompact(info.gap)}` : "已备齐";
+      el.style.color = info.gap > 0 ? "#e8b45a" : "#7fd4a0";
+    });
+  }
   const KA_LS = "fishidle-hud.keepalive";
   const keepAlive = {
     on: (() => { try { return localStorage.getItem(KA_LS) === "1"; } catch { return false; } })(),
@@ -331,6 +683,9 @@
     if (!g) return { status: "等待游戏加载…", sections: [], empty: null, alert: null };
     hookStore(g);
     const now = Date.now();
+    const cb = combatOf(g);
+    stepCombatRun(g, cb, now);
+    stepLifePotions(g, cb, now);
     const cs = String(g.connectionStatus ?? "").toLowerCase();
     let status = cs && cs !== "connected"
       ? `⚠ 连接: ${g.connectionStatus}`
@@ -348,9 +703,11 @@
       || q.some((e) => e?.type === "Crafting" && e.craftingRecipeId != null);
     const recipes = needCraft ? new Map((g.craftingRecipes ?? []).map((r) => [r.id, r])) : EMPTY_MAP;
     const inv = needCraft ? new Map((g.inventory ?? []).map((it) => [it.itemId, it.quantity ?? 0])) : EMPTY_MAP;
-    const ctx = { skillTick, recipes, inv, nowMs: now };
+    const needAlch = isAlchemyActivity(cur) || q.some((e) => isAlchemyActivity(e));
+    const ctx = { skillTick, recipes, inv, nowMs: now, alch: needAlch ? alchInventory(g) : null };
 
     const craftCtx = computeCraftCtx(cur, recipes, inv, skillTick);
+    const alchCtx = computeAlchCtx(cur, ctx);
     {
       const rows = [];
       if (cur) {
@@ -363,6 +720,10 @@
           rows.push({ label: "剩余（实际）", value: (craftCtx.planned === 0 || craftCtx.planned == null)
             ? `${craftCtx.actual} 次（∞，料尽为止）`
             : craftCtx.short ? `${craftCtx.actual}/${craftCtx.planned} 次` : `${craftCtx.actual} 次` });
+        } else if (alchCtx) {
+          rows.push({ label: "预计完成", value: alchCtx.short
+            ? `${alchCtx.label}（仅够 ${alchCtx.actual} 次）` : (alchCtx.est ? "≈ " : "") + fmtClock(alchCtx.eta), accent: !alchCtx.short });
+          rows.push({ label: "剩余（实际）", value: alchRemain(alchCtx) });
         } else {
           rows.push({ label: "预计完成", value: etaVal(eta, true) });
           if (Number.isFinite(cur.remainingTicks))
@@ -372,12 +733,11 @@
           else if (Number.isFinite(cur.remainingCount))
             rows.push({ label: "剩余", value: `${cur.remainingCount} 次` });
         }
-      } else if (g.combatState) {
-        const zone = (g.combatZones ?? []).find((z) => z.id === g.combatState.zoneId);
-        rows.push({ label: "战斗", value: `⚔ ${zone?.name ?? "战斗中"}（击杀 ${g.combatState.killCount ?? 0}）`, accent: true });
-      } else {
-        rows.push({ label: "状态", value: "空闲" });
       }
+      if (cb) rows.push({ label: "战斗", value: combatTitle(cb), accent: true });
+      else if (!cur) rows.push({ label: "状态", value: "空闲" });
+      if (cb) for (const row of combatMonitorRows()) rows.push(row);
+      else for (const row of lifePotionRows(g, now)) rows.push(row);
       parts.push({ title: "当前", rows });
     }
 
@@ -395,12 +755,13 @@
       const sumTxt = known ? (known < q.length ? "≥ " : "") + fmtDur(total) : (hasInf ? "" : "—");
       rows.push({ label: `合计（${q.length}/${g.maxQueueSlots ?? "?"}）`, value: sumTxt + (hasInf ? "＋∞" : "") });
       if (g.queueLoopEnabled) rows.push({ label: "循环模式", value: "开启" });
-      parts.push({ title: g.combatState ? "队列（战斗结束后执行）" : "队列", rows });
+      parts.push({ title: cb ? "队列（战斗结束后执行）" : "队列", rows });
     }
 
     const curSkill = (isEnhancementActivity(cur) || isAlchemyActivity(cur)) ? null
       : (cur ? (cur.skillType ?? cur.craftingProfession ?? null) : null);
-    const inCombat = !!g.combatState;
+    const inCombat = !!cb;
+    const directRate = !cb && cur ? gatherDirectRate(g, cur) : null;
     const upRows = [];
     for (const key of ["skills", "combatSkills"]) {
       for (const s of g[key] ?? []) {
@@ -411,23 +772,31 @@
         if (curSkill) { if (ty !== curSkill) continue; }
         else if (inCombat) { if (key !== "combatSkills") continue; }
         else continue;
+        const d = directRate && ty === directRate.ty ? directRate : null;
         const r = rateOf(k, now);
-        if (!r) {
+        const ser = series.get(k), lastAt = ser?.length ? ser[ser.length - 1].t : null;
+        const stale = lastAt != null && now - lastAt > RATE_FRESH_MS;
+        let xpSec = null, tag = "";
+        if (d && !stale) { xpSec = d.xpPerSec; tag = "，按次"; }
+        else if (r) { xpSec = r.xpPerSec; tag = stale ? "，估" : ""; }
+        if (xpSec == null) {
           if (curSkill && ty === curSkill)
             upRows.push({ label: `${zh(ty)} Lv.${s.level}（${s.experience}/${s.nextLevelExp}）`, value: "采样中…" });
           continue;
         }
-        const stale = now - r.lastChange > RATE_FRESH_MS;
         upRows.push({
-          label: `${zh(ty)} Lv.${s.level}（${(r.xpPerSec * 60).toFixed(1)} xp/分${stale ? "，估" : ""}）`,
-          value: fmtClock((s.nextLevelExp - s.experience) / r.xpPerSec),
+          label: `${zh(ty)} Lv.${s.level}（${(xpSec * 60).toFixed(1)} xp/分${tag}）`,
+          value: fmtClock((s.nextLevelExp - s.experience) / xpSec),
           accent: !stale, stale,
         });
       }
     }
     let skipSampled = false;
     if (craftCtx) {
-      const cx = craftXp.get(cur.craftingProfession);
+      const cs = g?.craftingSkillLevels?.[cur.craftingProfession];
+      const cx = cs && Number.isFinite(cs.experience) && Number.isFinite(cs.nextLevelExp)
+        ? { prof: cur.craftingProfession, lv: cs.level ?? null, xp: cs.experience, next: cs.nextLevelExp, at: now }
+        : craftXp.get(cur.craftingProfession);
       const rows = [];
       if (cx) {
         const crafts = Math.max(0, Math.ceil((cx.next - cx.xp) / craftCtx.r.xpPerCraft));
@@ -453,6 +822,19 @@
           value: "≈ " + fmtClock(craftCtx.eta), accent: !craftCtx.short });
       parts.push({ title: "生产预估", rows });
       skipSampled = true;
+    }
+    if (!cb && isAlchemyActivity(cur)) {
+      const ax = craftXp.get("Alchemy");
+      if (ax && Number.isFinite(ax.next) && ax.next > 0) {
+        const ready = ax.per > 0 && ax.tick > 0;
+        const staleA = ready && now - ax.at > RATE_FRESH_MS;
+        upRows.push(ready ? {
+          label: `炼金 Lv.${ax.lv ?? "?"}（${(ax.per / ax.tick * 60).toFixed(1)} xp/分${staleA ? "，估" : ""}）`,
+          value: fmtClock((ax.next - ax.xp) / (ax.per / ax.tick)), accent: !staleA, stale: staleA,
+        } : {
+          label: `炼金 Lv.${ax.lv ?? "?"}（${ax.xp}/${ax.next}）`, value: "采样中…", stale: true,
+        });
+      }
     }
     upRows.sort((a, b) => a.label.localeCompare(b.label));
     if (!skipSampled && upRows.length) parts.push({ title: "升级预估", rows: upRows });
@@ -621,6 +1003,28 @@
     }
   }
 
+  const LIFE_XP_CUM = [
+    0,180,360,540,720,996,1272,1548,1824,2123,
+    2560,3158,3917,4883,6102,8038,10370,13186,16530,20446,
+    25330,30962,37430,44822,53226,62730,73422,85390,98766,113594,
+    133265,154911,178690,204760,233200,265985,301535,340008,381562,426355,
+    474545,526211,581511,640603,703566,780678,868126,966726,1077294,1200646,
+    1345486,1505830,1682766,1877246,2090222,2322918,2576422,2851686,3149934,3472254,
+    3937554,4438274,4975734,5551694,6167474,6859594,7597034,8381554,9214694,10098214,
+    11033654,12022554,13066674,14167334,15326294,16636942,18013676,19458226,20971976,22556656,
+    24297036,26079282,27903394,29769026,31676524,33625542,35615734,37647100,39719294,41831970,
+    43985128,46178422,48411852,50684726,52997044,55348460,57738628,60167202,62633836,65138184,
+    67679900,70258984,72874744,75526834,78214908,80938620,83697624,86491574,89320124,92182928,
+    95079640,98009914,100973404,103969418,106997956,110058326,113150528,116273870,119428352,122613282,
+    125828660,129073794,132348684,135652638,138985310,142346700,145736116,149153558,152598680,156070790,
+    159569888,163095628,166647664,170225650,173829240,177458434,181112540,184791558,188495142,192222946,
+    195974624,199750176,203549256,207371518,211216616,215084550,218974974,222887542,226822254,230778418,
+    234756380,238755448,242775622,246816556,250878250,254960358,259062534,263184778,267327090,271488778,
+    275670188,279870628,284090098,288328598,292585782,296861650,301155856,305468054,309798590,314146772,
+    318512946,322896420,327297540,331715960,336151334,340603662,345072944,349558834,354061332,358580438,
+    363115806,367667436,372234982,376818444,381417822,386033116,390663980,395310068,399971726,404648608,
+    409340714,414047698,418769906,423506992,428258610,433025106,437806134,442601348,447411094,452235026,
+  ];
   const FH_INFO_ID = "fh-craft-level-info";
   function enhanceStartDialog() {
     if (!modules.dialog) return;
@@ -632,7 +1036,7 @@
       delete dlg.dataset.fhItem;
       return;
     }
-    const gm = text.match(/开始采集\s*[×x]\s*([^\s]+)/);
+    const gm = text.match(/开始(?:采集|钓鱼|伐木|采矿)\s*[×x]\s*([^\s]+)/);
     const am = text.match(/开始炼金\s*[×x]\s*([^\s]+)/);
     const m = gm ?? am ?? text.match(/开始(?!采集|战斗|炼金)[^×\s]*\s*[×x]\s*([^\s]+)/);
     if (!m) { document.getElementById(FH_INFO_ID)?.remove(); return; }
@@ -653,44 +1057,115 @@
 
     const g = getGameStore();
     const recipe = !isGather && !isAlchemy ? (g?.craftingRecipes ?? []).find((r) => r.craftedItemName === itemName) : null;
-    const resource = isGather ? (g?.resources ?? []).find((r) => r.name === itemName) : null;
-    const ax = isAlchemy ? craftXp.get("Alchemy") : null;
-    const cx = recipe && craftXp.get(recipe.profession);
+    let resource = isGather ? (g?.resources ?? []).find((r) => r.name === itemName) : null;
+    if (isGather && !resource) {
+      const loc = (g?.locations ?? []).find((l) => l.name === itemName);
+      const atLoc = loc ? (g?.resources ?? []).filter((r) => r.locationId === loc.id) : [];
+      resource = atLoc.sort((a, b) => (a.tier ?? 1) - (b.tier ?? 1))[0] ?? null;
+    }
+    const ax = isAlchemy ? (g?.craftingSkillLevels?.Alchemy ?? craftXp.get("Alchemy")) : null;
+    const cx = recipe ? (g?.craftingSkillLevels?.[recipe.profession] ?? craftXp.get(recipe.profession)) : null;
     const host = document.createElement("div");
     host.id = FH_INFO_ID;
     host.style.cssText = `margin:8px 0;padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.7;
       background:rgba(120,160,255,.08);border:1px dashed rgba(120,160,255,.35);color:inherit;`;
     const dlgRow = (k, v, accent) => fhRow(k, v, { accent, accentColor: "#4ade80", bold: true, gap: 16, lo: ".7" });
-    if (isGather && !resource) {
-      host.innerHTML = dlgRow("FishIdle HUD", "未找到资源数据");
-    } else if (isGather) {
+    let si = null;
+    if (isGather && resource) {
       const st = resource.skillType;
       const sk = (g?.skills ?? []).find((s) => s.skillType === st);
       const gx = gatherXp.get(st + "|" + resource.id);
-      if (!sk || !(sk.nextLevelExp > 0)) host.innerHTML = dlgRow("FishIdle HUD", "未找到技能数据");
-      else {
-        const per = gx?.per > 0 ? gx.per : gatherXpPer(resource.tier, sk.level);
-        const t = Number.isFinite(gx?.tick) && gx.tick > 0 ? gx.tick
-          : gatherInterval(resource.tier, sk.level, gatherToolTier(g, st));
-        const times = Math.max(0, Math.ceil((sk.nextLevelExp - sk.experience) / per));
-        host.innerHTML =
-          dlgRow(`升级所需次数（${zh(st)} Lv.${sk.level}，${sk.experience}/${sk.nextLevelExp} xp，每次 +${per}）`, `${times} 次`, true) +
-          dlgRow("升级预计时间（单次 ≈ " + (+t).toFixed(1) + " 秒）", "≈ " + fmtDur(times * t), true);
-      }
+      if (sk && sk.nextLevelExp > 0) si = { lv: sk.level, xp: sk.experience, next: sk.nextLevelExp,
+        per: gx?.per > 0 ? gx.per : gatherXpPer(resource.tier, sk.level),
+        t: Number.isFinite(gx?.tick) && gx.tick > 0 ? gx.tick : gatherInterval(resource.tier, sk.level, gatherToolTier(g, st)),
+        label: `${zh(st)} Lv.${sk.level}` };
+    } else if (recipe) {
+      const cs = g?.craftingSkillLevels?.[recipe.profession];
+      const cx2 = craftXp.get(recipe.profession);
+      const lv = cs ? cs.level : cx2?.lv ?? null;
+      const xp = cs ? cs.experience : cx2?.xp ?? 0;
+      const next = cs ? cs.nextLevelExp : cx2?.next;
+      if (lv != null && next > 0) si = { lv, xp, next, per: recipe.xpPerCraft,
+        t: Number.isFinite(recipe.baseTickIntervalSeconds) ? recipe.baseTickIntervalSeconds : null,
+        label: `${zh(recipe.profession)} Lv.${lv}` };
     } else if (isAlchemy) {
-      host.innerHTML = ax
-        ? dlgRow(`炼金 Lv.${ax.lv ?? "?"}（${ax.xp}/${ax.next} xp）`, "单次经验待采样", true)
-        : dlgRow("炼金升级预估", "先生产一次以采样经验数据");
-    } else if (!recipe) {
-      host.innerHTML = dlgRow("FishIdle HUD", "未找到配方数据");
-    } else if (!cx || !Number.isFinite(cx.next) || !Number.isFinite(cx.xp) || !(recipe.xpPerCraft > 0)) {
-      host.innerHTML = dlgRow("升级预估", "本次会话未生产过该职业，暂无经验数据");
+      const cs = g?.craftingSkillLevels?.Alchemy;
+      const lv = cs ? cs.level : ax?.lv ?? null;
+      const xp = cs ? cs.experience : ax?.xp ?? 0;
+      const next = cs ? cs.nextLevelExp : ax?.next;
+      if (lv != null && next > 0) si = { lv, xp, next, per: null, t: null, label: `炼金 Lv.${lv}` };
+    }
+    const lifeCum = (lv) => (lv >= 1 && lv <= LIFE_XP_CUM.length ? LIFE_XP_CUM[lv - 1] : null);
+    const rowsFor = (target) => {
+      if (!si) return "";
+      const need = Math.max(0, (lifeCum(target) ?? 0) - (lifeCum(si.lv) ?? 0) - si.xp);
+      const times = si.per ? Math.ceil(need / si.per) : null;
+      const out = [dlgRow(`升到 Lv.${target}（还需 ${fmtCompact(need)} xp）`, si.per ? `${times} 次` : "单次经验待采样", true)];
+      if (si.per && si.t) out.push(dlgRow(`预计时间（单次 ≈ ${(+si.t).toFixed(1)} 秒）`, "≈ " + fmtDur(times * si.t), true));
+      return out.join("");
+    };
+    if (!si) {
+      host.innerHTML = isGather ? dlgRow("FishIdle HUD", resource ? "未找到技能数据" : "未找到资源数据")
+        : recipe ? dlgRow("升级预估", "本次会话未生产过该职业，暂无经验数据")
+        : isAlchemy ? dlgRow("炼金升级预估", "先生产一次以采样经验数据")
+        : dlgRow("FishIdle HUD", "未找到配方数据");
     } else {
-      const t = Number.isFinite(recipe.baseTickIntervalSeconds) ? recipe.baseTickIntervalSeconds : null;
-      const crafts = Math.max(0, Math.ceil((cx.next - cx.xp) / recipe.xpPerCraft));
-      host.innerHTML =
-        dlgRow(`升级所需次数（${zh(recipe.profession)} Lv.${cx.lv}，${cx.xp}/${cx.next} xp）`, `${crafts} 次`, true) +
-        (t ? dlgRow("升级预计时间（单次 ≈ " + (+t).toFixed(1) + " 秒）", "≈ " + fmtDur(crafts * t), true) : "");
+      host.innerHTML = `<div class="fh-rows"></div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:6px;font-size:12px;">
+          <span style="opacity:.7;">目标等级</span>
+          <input class="fh-target" type="number" min="${si.lv + 1}" max="${LIFE_XP_CUM.length}" step="1" value="${si.lv + 1}"
+            style="all:unset;width:56px;text-align:center;padding:2px 4px;border:1px solid rgba(120,160,255,.35);border-radius:6px;background:rgba(120,160,255,.08);color:inherit;">
+          <span style="opacity:.55;">按游戏帮助的生活技能经验表计算</span>
+        </label>`;
+      const rowsEl = host.querySelector(".fh-rows");
+      const targetInp = host.querySelector(".fh-target");
+      const render = (t) => { rowsEl.innerHTML = rowsFor(t); };
+      targetInp.addEventListener("input", () => {
+        const n = Math.round(+targetInp.value);
+        if (Number.isFinite(n)) render(Math.min(LIFE_XP_CUM.length, Math.max(si.lv + 1, n)));
+      });
+      render(si.lv + 1);
+      if ((recipe || isGather) && Number.isFinite(si.t) && si.t > 0) {
+        const countEl = document.createElement("div");
+        countEl.className = "fh-count-rows";
+        rowsEl.parentNode.insertBefore(countEl, rowsEl.nextSibling);
+        const invMap = new Map((g?.inventory ?? []).map((it2) => [it2.itemId, it2.quantity ?? 0]));
+        const possible = recipe && (recipe.ingredients ?? []).length
+          ? Math.min(...recipe.ingredients.map((i) => Math.floor((invMap.get(i.itemId) ?? 0) / (i.quantity || 1))))
+          : Infinity;
+        const perHour = Math.round(3600 / si.t);
+        const outName = isGather ? (resource?.name ?? itemName) : null;
+        const drop = new RegExp((resource?.name ?? itemName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s+库存\\s*\\d+\\s*×(\\d+)(?:–(\\d+))?\\s*(\\d+)%").exec(text);
+        const yMin = drop ? +drop[1] : 1, yMax = drop ? (+drop[2] ?? +drop[1]) : 1, dropRate = drop ? +drop[3] / 100 : 1;
+        const repeatInp = dlg.querySelector('input[aria-label="重复次数"]');
+        const renderCount = () => {
+          const raw = (repeatInp?.value ?? "").trim();
+          const cnt = raw === "∞" || raw.toUpperCase() === "MAX" ? Infinity
+            : Number.isFinite(+raw) && +raw > 0 ? Math.floor(+raw) : null;
+          if (cnt == null) { countEl.innerHTML = ""; return; }
+          const can = Math.min(cnt, possible);
+          const yieldTxt = (n) => {
+            const outs = [];
+            if (outName) {
+              const lo = Math.round(n * yMin * dropRate), hi = Math.round(n * yMax * dropRate);
+              outs.push(`${outName} ×${lo === hi ? fmtCompact(lo) : fmtCompact(lo) + "–" + fmtCompact(hi)}`);
+            }
+            if (si.per) outs.push(`+${fmtCompact(n * si.per)} xp`);
+            return outs.length ? ` · ${outs.join(" · ")}` : "";
+          };
+          const rows = [cnt === Infinity
+            ? { label: "本次 ∞ 次", value: recipe ? "料尽为止" : "∞", accent: true }
+            : { label: `本次 ${fmtCompact(cnt)} 次`,
+                value: (can < cnt ? `缺料（仅够 ${fmtCompact(can)} 次）` : "≈ " + fmtClock(can * si.t)) + yieldTxt(can), accent: true }];
+          rows.push({ label: "每小时", value: `≈${perHour} ${isGather ? "次" : "件"}${yieldTxt(perHour)}` });
+          countEl.innerHTML = rows.map((r) => dlgRow(r.label, r.value, r.accent)).join("");
+        };
+        renderCount();
+        if (dlg._fhCount) { dlg.removeEventListener("input", dlg._fhCount); dlg.removeEventListener("click", dlg._fhCount); }
+        dlg._fhCount = renderCount;
+        dlg.addEventListener("input", renderCount);
+        dlg.addEventListener("click", renderCount);
+      }
     }
     if (modules.fav && (recipe || resource)) {
       const favBtn = document.createElement("button");
@@ -716,12 +1191,179 @@
     }
     target.parentNode.insertBefore(host, target);
   }
+
+  function parseAlchCard(card) {
+    const t = (card.innerText ?? "").replace(/\s+/g, " ");
+    const sec = parseFloat((t.match(/时间 ([\d.]+)s/) ?? [])[1]);
+    if (!Number.isFinite(sec) || sec <= 0) return null;
+    const countRaw = card.querySelector(".queue-input")?.value?.trim() ?? "";
+    const returns = [];
+    const seg = t.match(/预计返还 (.*?) 重复次数/);
+    if (seg) for (const m of seg[1].matchAll(/(?:T\d+ )?([^\s]+?) ×([\d.]+)/g))
+      returns.push({ name: m[1], qty: parseFloat(m[2]) });
+    return {
+      sec,
+      count: countRaw === "∞" ? Infinity : Number.isFinite(+countRaw) && +countRaw > 0 ? Math.floor(+countRaw) : null,
+      xp: parseFloat((t.match(/经验 \+(\d+)/) ?? [])[1]),
+      rate: parseFloat((t.match(/成功率 ([\d.]+)%/) ?? [])[1]),
+      gain: parseFloat((t.match(/收益 \+(\d+) 金币/) ?? [])[1]),
+      cost: parseFloat((t.match(/成本 (\d+) 金币/) ?? [])[1]),
+      crit: /暴击 ([\d.]+)% · \+(\d+) 金币/.exec(t),
+      returns,
+    };
+  }
+  function alchCardRows(p) {
+    const oph = 3600 / p.sec;
+    const parts = [`${oph >= 100 ? Math.round(oph) : oph.toFixed(1)} 次/时`];
+    if (Number.isFinite(p.xp)) parts.push(`经验 +${fmtCompact(oph * p.xp)}/时`);
+    let gold = null;
+    if (Number.isFinite(p.gain)) {
+      const pct = p.crit ? parseFloat(p.crit[1]) : 0, cg = p.crit ? parseFloat(p.crit[2]) : 0;
+      gold = (p.rate ?? 100) / 100 * ((1 - pct / 100) * p.gain + pct / 100 * cg);
+    } else if (Number.isFinite(p.cost)) gold = -p.cost;
+    if (gold != null) parts.push(`金币 ${gold >= 0 ? "+" : "−"}${fmtCompact(Math.abs(oph * gold))}/时`);
+    for (const r of p.returns) parts.push(`${r.name} +${fmtCompact(oph * r.qty)}/时`);
+    const rows = [];
+    if (Number.isFinite(p.count)) rows.push({ label: `本次 ${fmtCompact(p.count)} 次`, value: "≈ " + fmtClock(p.count * p.sec), accent: true });
+    rows.push({ label: "每小时", value: parts.join(" · ") });
+    return rows;
+  }
+  const FH_ALCH_ID = "fh-alch-info";
+  function enhanceAlchCard() {
+    if (!modules.dialog) { document.getElementById(FH_ALCH_ID)?.remove(); return; }
+    const card = document.querySelector(".alch-card");
+    const anchor = card?.querySelector(".queue-input-row");
+    if (!card || !anchor) { document.getElementById(FH_ALCH_ID)?.remove(); return; }
+    let host = document.getElementById(FH_ALCH_ID);
+    if (!host || host.nextElementSibling !== anchor) {
+      host?.remove();
+      host = document.createElement("div");
+      host.id = FH_ALCH_ID;
+      anchor.parentNode.insertBefore(host, anchor);
+    }
+    const p = parseAlchCard(card);
+    const rows = p ? alchCardRows(p) : [];
+    const html = rows.map((r) => fhRow(r.label, r.value, r)).join("");
+    if (host.dataset.h !== html) { host.innerHTML = `<div class="fh-rows">${html}</div>`; host.dataset.h = html; }
+    const inp = card.querySelector(".queue-input");
+    if (inp && inp._fhHook !== enhanceAlchCard) {
+      inp._fhHook = enhanceAlchCard;
+      inp.addEventListener("input", () => enhanceAlchCard());
+    }
+    if (card._fhHook !== enhanceAlchCard) {
+      card._fhHook = enhanceAlchCard;
+      card.addEventListener("click", () => enhanceAlchCard());
+    }
+  }
+
+  const ENH_UNLOCK = [1, 10, 20, 35, 50, 65, 80];
+  function enhRate(target, skill, tier, catalyst) {
+    const unlock = ENH_UNLOCK[Math.min(7, Math.max(1, tier)) - 1] ?? 80;
+    const span = 200 - unlock;
+    const w = skill < unlock ? 0
+      : span <= 0 ? 1
+      : (() => { const i = Math.min(1, Math.max(0, (skill - unlock) / span));
+          const a = Math.min(1, Math.max(0, (Math.min(200, Math.max(unlock, 100)) - unlock) / span));
+          return a + (1 - a) * i; })();
+    const t = Math.min(20, Math.max(1, target));
+    const n = 2 + 4 * w, decay = Math.max(0, 0.18 - 0.06 * w), x = Math.max(0, t - n);
+    const base = t <= 10
+      ? (x <= 0 ? 1 : Math.exp(-decay * x ** 1.55))
+      : (() => { const x10 = Math.max(0, 10 - n); return (x10 <= 0 ? 1 : Math.exp(-decay * x10 ** 1.55)) * 0.45 ** (t - 10); })();
+    const rate = base * (skill >= unlock ? 1 : Math.max(0.01, (skill / unlock) ** 3));
+    return Math.min(1, Math.max(0, catalyst ? rate * 1.25 : rate));
+  }
+  function enhGold(target, tier, dagger) {
+    const a = TIER_COST_MUL[Math.min(8, Math.max(1, tier)) - 1] ?? 1;
+    const t = Math.min(20, Math.max(1, target));
+    const s = Math.round(40 * a * (1 + 0.1 * (t - 1) / 19));
+    return dagger ? Math.max(1, Math.round(s * 0.75)) : s;
+  }
+  function enhWalk(cur, target, skill, tier, dagger, xpPer, catalyst, catMin) {
+    let ePrev = 1, attempts = 0, gold = 0;
+    for (let plus = 1; plus <= target; plus++) {
+      const p = Math.max(0.01, enhRate(plus, skill, tier, catalyst && (!catMin || plus >= catMin)));
+      const e = plus === 1 ? 1 / p : (1 + (1 - p) * ePrev) / p;
+      ePrev = e;
+      if (plus > cur) { attempts += e; gold += e * enhGold(plus, tier, dagger); }
+    }
+    return { attempts, gold, xp: attempts * xpPer };
+  }
+  function enhTickEst(g, itemId) {
+    const it = (g?.inventory ?? []).find((i) => i.itemId === itemId);
+    const tier = Math.min(7, Math.max(1, it?.tier ?? 1));
+    const lv = g?.craftingSkillLevels?.Enhancement?.level ?? 1;
+    const hammer = (g?.equippedCraftingTools ?? []).find((t) => t.profession === "Enhancement")?.toolTier ?? 0;
+    return gatherInterval(tier, lv, hammer) * (/Dagger/i.test(it?.category ?? "") ? 0.75 : 1);
+  }
+  const enhPreview = { last: null };
+  const FH_ENH_ID = "fh-enh-info";
+  function enhanceEnhCard() {
+    if (!modules.dialog) { document.getElementById(FH_ENH_ID)?.remove(); return; }
+    const card = document.querySelector(".enh-card");
+    const anchor = card?.querySelector(".enh-actions");
+    if (!card || !anchor) { document.getElementById(FH_ENH_ID)?.remove(); return; }
+    enhPreviewTap();
+    let host = document.getElementById(FH_ENH_ID);
+    if (!host || host.nextElementSibling !== anchor) {
+      host?.remove();
+      host = document.createElement("div");
+      host.id = FH_ENH_ID;
+      anchor.parentNode.insertBefore(host, anchor);
+    }
+    const draw = (rows) => {
+      const html = rows.map((r) => fhRow(r.label, r.value, r)).join("");
+      if (host.dataset.h !== html) { host.innerHTML = html ? `<div class="fh-rows">${html}</div>` : ""; host.dataset.h = html; }
+    };
+    const t = (card.innerText ?? "").replace(/\s+/g, " ");
+    const cur = parseInt((t.match(/当前\+(\d+)/) ?? [])[1] ?? "0", 10) || 0;
+    const target = parseInt(card.querySelector(".level-input")?.value ?? "", 10);
+    const sel = enhPreview.last;
+    if (!sel?.itemId || !Number.isFinite(target) || target <= cur || cur >= 20) { draw([]); return; }
+    const g = getGameStore();
+    const it = (g?.inventory ?? []).find((i) => i.itemId === sel.itemId);
+    const tier = Math.min(7, Math.max(1, it?.tier ?? 1));
+    const skill = g?.craftingSkillLevels?.Enhancement?.level ?? 1;
+    const dagger = /Dagger/i.test(it?.category ?? "");
+    const xpPer = sel.r?.xpGain > 0 ? sel.r.xpGain : [10, 22, 42, 75, 130, 210, 330][tier - 1];
+    const catMin = sel.r?.catalystMinTarget > 0 ? sel.r.catalystMinTarget : null;
+    const w = enhWalk(cur, target, skill, tier, dagger, xpPer, sel.catalyst, catMin);
+    const time = w.attempts * enhTickEst(g, sel.itemId);
+    draw([
+      { label: `强化到 +${target} 期望`, value: `${Math.round(w.attempts)} 次`, accent: true },
+      { label: "期望金币", value: `−${fmtCompact(w.gold)}` },
+      { label: "期望时间", value: "≈ " + fmtClock(time) + "（估）" },
+      { label: "每小时", value: `经验 +${fmtCompact(w.xp / time * 3600)} · 金币 −${fmtCompact(w.gold / time * 3600)}` },
+    ]);
+    if (card._fhHook !== enhanceEnhCard) {
+      card._fhHook = enhanceEnhCard;
+      card.addEventListener("input", () => enhanceEnhCard());
+      card.addEventListener("change", () => enhanceEnhCard());
+      card.addEventListener("click", () => enhanceEnhCard());
+    }
+  }
+  function enhPreviewTap() {
+    if (enhPreview.tapped) return;
+    enhPreview.tapped = true;
+    hubClientWith(["getEnhancementPreview"], (hub) => {
+      const orig = hub.getEnhancementPreview;
+      hub.getEnhancementPreview = function (...args) {
+        const p = Promise.resolve(orig.apply(this, args));
+        p.then((r) => { try {
+          if (r && Number.isFinite(args[0])) enhPreview.last = { itemId: args[0], catalyst: !!args[2], r };
+        } catch {} }).catch(() => {});
+        return p;
+      };
+    });
+  }
   const inHudTree = (n) => n === root || root.contains(n)
     || (favPage?.contains(n) ?? false) || (calcPage?.contains(n) ?? false);
   let navInstallAt = 0;
   const hudObserver = new MutationObserver((muts) => {
     if (muts.every((mu) => inHudTree(mu.target))) return;
     try { enhanceStartDialog(); } catch {}
+    try { enhanceAlchCard(); } catch {}
+    try { enhanceEnhCard(); } catch {}
     const now = Date.now();
     if (now - navInstallAt >= 250) {
       navInstallAt = now;
@@ -1173,6 +1815,7 @@
     { key: "calc", label: "发育计算器", desc: "左侧栏的发育入口" },
     { key: "fav", label: "收藏夹", desc: "左侧栏的收藏入口，以及对话框和计算器里的收藏按钮" },
     { key: "dialog", label: "对话框增强", desc: "开始制造 / 采集 / 炼金对话框里的升级次数和预计时间" },
+    { key: "lodge", label: "渔舍计算器", desc: "渔舍页显示每个材料的差额（需求 − 已填入 − 背包）" },
   ];
   const modules = Object.fromEntries(MODULES.map((m) => [m.key, true]));
   try {
@@ -1236,8 +1879,20 @@
           <input class="settings-check" type="checkbox" data-fh-module="${m.key}"${modules[m.key] ? " checked" : ""}>
           <span ${sc}><strong ${sc}>${m.label}</strong><span class="hint" style="display:block;margin-top:2px;" ${sc}>${m.desc}</span></span>
         </label>`).join("")}
+        <label class="field-row" ${sc}>
+          <span class="field-label" ${sc}>药水告警阈值（分钟）</span>
+          <input class="input" type="number" min="0" max="1440" step="1" data-fh-potion-low value="${potionLowMin}" ${sc}>
+        </label>
+        <p class="hint" ${sc}>战斗中药水的耗尽时间低于它时在面板里标黄，0 表示不提醒。</p>
       </section>`;
-    pane.addEventListener("change", (e) => { const k = e.target.dataset.fhModule; if (k in modules) setModule(k, e.target.checked); });
+    pane.addEventListener("change", (e) => {
+      const k = e.target.dataset.fhModule;
+      if (k in modules) { setModule(k, e.target.checked); return; }
+      if (e.target.dataset.fhPotionLow == null) return;
+      potionLowMin = Number.isNaN(e.target.valueAsNumber) ? potionLowMin : potionLowOf(e.target.valueAsNumber);
+      e.target.value = potionLowMin;
+      try { localStorage.setItem(POTION_LOW_LS, String(potionLowMin)); } catch {}
+    });
     content.appendChild(pane);
   }
   document.addEventListener("click", (e) => {
@@ -1300,6 +1955,7 @@
     if (!document.hidden && modules.hud) renderDom(m);
     renderPip(m);
     if (keepAlive.on && document.hidden) { try { getPiniaStore("combatVfx")?.prune?.(); } catch {} }
+    if (modules.lodge) renderLodgeGaps();
   }
   function startUi() {
     applyModules();
