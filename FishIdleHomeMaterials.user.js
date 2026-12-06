@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 渔舍一键收藏
 // @namespace    fishidle-lodge-fav
-// @version      1.4.0
-// @description  渔舍一键收藏：启动时同步 /api/items 与 /api/recipes，按 itemId 补全配方原料名称；独立存储、按生产链分组、跨子建筑数量累加。
+// @version      1.6.0
+// @description  渔舍一键收藏：材料/整组可勾选记录已收集；打开面板时按背包和当前渔舍进度自动勾选已收集项；全勾选的组默认折叠、未全选默认展开。
 // @author       ZDream03
 // @match        https://fishidle.com/game/*
 // @downloadURL  https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleHomeMaterials.user.js
@@ -307,6 +307,7 @@
         prof: recipeProf(recipe),
         name: row.name,
         count: Math.max(1, Math.ceil(row.net / resultQty(recipe))),
+        need: Math.max(0, Math.round(row.net)),
       };
     }
     if (resource) {
@@ -316,6 +317,7 @@
         prof: resource.skillType ?? resource.gatheringSkill,
         name: row.name,
         count: Math.max(1, Math.ceil(row.net / gatherYield(resource))),
+        need: Math.max(0, Math.round(row.net)),
       };
     }
     return null;
@@ -649,13 +651,16 @@
       if (!f.sources || typeof f.sources !== "object") {
         f.sources = { legacy: Number(f.count) || 0 };
       }
+      if (!f.needs || typeof f.needs !== "object") f.needs = {};
     }
 
     // 先移除这个来源之前的贡献
     for (const f of favs) {
       if (!(sourceKey in f.sources)) continue;
       delete f.sources[sourceKey];
+      delete f.needs[sourceKey];
       f.count = Object.values(f.sources).reduce((s, v) => s + (Number(v) || 0), 0);
+      f.need = Object.values(f.needs).reduce((s, v) => s + (Number(v) || 0), 0);
     }
     let alive = favs.filter((f) => f.count > 0);
     const touched = new Set();
@@ -665,19 +670,24 @@
     for (const item of batch) {
       const k = `${item.kind}|${item.id}`;
       const prev = incoming.get(k);
-      if (prev) prev.count += item.count;
-      else incoming.set(k, { ...item });
+      if (prev) {
+        prev.count += item.count;
+        prev.need = (Number(prev.need) || 0) + (Number(item.need) || 0);
+      } else incoming.set(k, { ...item });
     }
 
     for (const item of incoming.values()) {
       const k = `${item.kind}|${item.id}`;
       touched.add(k);
+      const need = Number(item.need) || 0;
       const old = alive.find((f) => `${f.kind}|${f.id}` === k);
       if (old) {
         // 这条材料如果来自旧版无来源数据，视为被本次添加替换
         if (old.sources.legacy != null) delete old.sources.legacy;
         old.sources[sourceKey] = item.count;
+        old.needs[sourceKey] = need;
         old.count = Object.values(old.sources).reduce((s, v) => s + (Number(v) || 0), 0);
+        old.need = Object.values(old.needs).reduce((s, v) => s + (Number(v) || 0), 0);
         old.name = item.name ?? old.name;
         old.prof = item.prof ?? old.prof;
         old.ts = Date.now();
@@ -685,7 +695,9 @@
         alive.push({
           ...item,
           count: item.count,
+          need,
           sources: { [sourceKey]: item.count },
+          needs: { [sourceKey]: need },
           ts: Date.now(),
         });
       }
@@ -955,6 +967,8 @@
   let nav = null;
   let panelGroups = [];
   const collapsedGroups = new Set();
+  const knownGroups = new Set();
+  let autoCheckOpen = false;
   let clearArmUntil = 0;
   let lastFavJson = null;
 
@@ -971,6 +985,105 @@
     String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   const favKey = (f) => `${f.kind}|${f.id}`;
+
+  const CHECK_LS = "fishidle-lodge-fav.checks";
+  const checkedItems = new Set();
+  try {
+    for (const k of JSON.parse(localStorage.getItem(CHECK_LS) || "[]")) {
+      if (typeof k === "string") checkedItems.add(k);
+    }
+  } catch {}
+
+  function persistChecks() {
+    try {
+      localStorage.setItem(CHECK_LS, JSON.stringify([...checkedItems]));
+    } catch {}
+  }
+
+  function isChecked(f) {
+    return checkedItems.has(favKey(f));
+  }
+
+  function setChecked(f, on) {
+    const k = favKey(f);
+    if (on) checkedItems.add(k);
+    else checkedItems.delete(k);
+    persistChecks();
+  }
+
+  const groupKeyOf = (grp) => grp.items.map(favKey).sort().join("~");
+
+  function groupCheckState(grp) {
+    const total = grp.items.length;
+    let count = 0;
+    for (const f of grp.items) if (isChecked(f)) count++;
+    return { total, count, checked: total > 0 && count === total, some: count > 0 && count < total };
+  }
+
+  // 需要收集的“件数”：新数据直接读 need；旧数据按次数 × 每次产出估算
+  function needOf(f, cat) {
+    const n = Number(f.need);
+    const srcCount = Object.keys(f.sources ?? {}).length;
+    const needCount = Object.keys(f.needs ?? {}).length;
+    if (Number.isFinite(n) && n > 0 && needCount >= srcCount) return n;
+    const hit = cat?.lookup?.(f.name, null) ?? {};
+    if (hit.recipe) return Math.max(1, Math.ceil((Number(f.count) || 0) * resultQty(hit.recipe)));
+    if (hit.resource) return Math.max(1, Math.ceil((Number(f.count) || 0) * gatherYield(hit.resource)));
+    return 0;
+  }
+
+  function inventoryMap(g, cat) {
+    const inv = new Map();
+    for (const it of g?.inventory ?? []) {
+      if ((it?.enhancementLevel ?? 0) !== 0) continue;
+      const qty = Number(it.quantity) || 0;
+      if (it?.itemId != null) inv.set(it.itemId, (inv.get(it.itemId) ?? 0) + qty);
+      const name = cat?.nameById?.get(it?.itemId) ?? it?.name;
+      if (name) inv.set(name, (inv.get(name) ?? 0) + qty);
+    }
+    return inv;
+  }
+
+  function haveOf(f, cat, inv) {
+    const hit = cat?.lookup?.(f.name, null) ?? {};
+    const itemId = hit.recipe ? craftedId(hit.recipe) : hit.resource?.itemId ?? null;
+    if (itemId != null) return inv.get(itemId) ?? inv.get(f.name) ?? 0;
+    return inv.get(f.name) ?? 0;
+  }
+
+  // 打开面板时：库存/当前渔舍进度已经满足需求的项目自动勾选
+  function autoCheckCollected(favs, cat, g = getGameStore()) {
+    if (!cat || !g) return 0;
+    const inv = inventoryMap(g, cat);
+    let rows = [];
+    try {
+      rows = collectCostRows();
+    } catch {}
+    const doneNames = new Set(rows.filter((row) => row.gap <= 0).map((row) => row.name));
+    const srcKey = rows.length ? currentSourceKey(rows) : null;
+    let changed = 0;
+    for (const f of favs) {
+      if (isChecked(f)) continue;
+      // 只有“仅属于当前子建筑”的项目，才能直接按当前成本行的已备齐状态判断
+      const onlyCurrent =
+        srcKey &&
+        f.sources &&
+        Object.keys(f.sources).length === 1 &&
+        f.sources[srcKey] != null;
+      if (onlyCurrent && doneNames.has(f.name)) {
+        checkedItems.add(favKey(f));
+        changed++;
+        continue;
+      }
+      const need = needOf(f, cat);
+      if (need > 0 && haveOf(f, cat, inv) >= need) {
+        checkedItems.add(favKey(f));
+        changed++;
+      }
+    }
+    if (changed) persistChecks();
+    return changed;
+  }
 
   function favByKey(key) {
     for (const f of loadFavs()) if (favKey(f) === key) return f;
@@ -1015,22 +1128,32 @@
     panel.addEventListener("click", onPanelClick);
     syncPanelPos();
     lastFavJson = null;
+    // 每次打开都按 check 状态重新决定默认折叠
+    collapsedGroups.clear();
+    knownGroups.clear();
+    autoCheckOpen = true;
     renderPanel(true);
     nav?.classList.add("active");
   }
 
-  function panelRow(f) {
+  function panelRow(f, inv, cat) {
     const key = favKey(f);
+    const checked = isChecked(f);
     const isGather = f.kind === "Gathering";
     const count = f.count === 0 ? "∞" : fmt(Number(f.count));
+    const need = cat ? needOf(f, cat) : 0;
+    const have = cat && inv ? haveOf(f, cat, inv) : 0;
+    const hint = need > 0 ? `需 ${fmt(need)} 件，现有 ${fmt(have)} 件` : "标记为已收集";
     const sources = f.sources && typeof f.sources === "object" ? Object.entries(f.sources) : [];
     const detail = sources
       .map(([k, v]) => `${String(k).replace(/^facility:/, "子建筑·").replace(/^plan:/, "清单·").replace(/^lodge$/, "渔舍").replace(/^legacy$/, "旧版")} ${v}`)
       .join(" / ");
     const merged = sources.length > 1 ? ` · ${sources.length} 处` : "";
-    return `<div style="display:grid;grid-template-columns:minmax(130px,1fr) auto auto auto auto;gap:8px;align-items:center;padding:6px 10px;border-top:1px solid rgba(255,255,255,.05);">
+    return `<div style="display:grid;grid-template-columns:auto minmax(130px,1fr) auto auto auto auto;gap:8px;align-items:center;padding:6px 10px;border-top:1px solid rgba(255,255,255,.05);${checked ? "opacity:.55;" : ""}">
+        <input type="checkbox" data-check-item="${esc(key)}"${checked ? " checked" : ""}
+          title="${esc(checked ? `已收集（${hint}）` : hint)}" style="accent-color:#facc15;width:14px;height:14px;margin:0;cursor:pointer;">
         <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-          <b style="font-weight:600;">${esc(f.name)}</b>
+          <b style="font-weight:600;${checked ? "text-decoration:line-through;" : ""}">${esc(f.name)}</b>
           <span style="font-size:10px;padding:1px 5px;border-radius:4px;margin-left:6px;background:${isGather ? "rgb(21,94,90)" : "rgb(75,85,99)"};">${isGather ? "采集" : "制造"}</span>
         </div>
         <div title="${esc(detail)}" style="opacity:.75;font-variant-numeric:tabular-nums;">合计 ${count}${merged}</div>
@@ -1046,13 +1169,32 @@
     try {
       raw = localStorage.getItem(FAV_LS) || "[]";
     } catch {}
-    if (!force && raw === lastFavJson) return;
+    if (!force && !autoCheckOpen && raw === lastFavJson) return;
     lastFavJson = raw;
 
     const scrollTop = panel.scrollTop;
     const favs = loadFavs();
+
+    // 清理已经不在收藏里的 check 记录
+    const validKeys = new Set(favs.map(favKey));
+    let pruned = false;
+    for (const k of checkedItems) {
+      if (!validKeys.has(k)) {
+        checkedItems.delete(k);
+        pruned = true;
+      }
+    }
+    if (pruned) persistChecks();
+
     const g = getGameStore();
     const cat = g ? catalogFor(g) : null;
+    if (autoCheckOpen && cat && g) {
+      autoCheckCollected(favs, cat, g);
+      autoCheckOpen = false;
+    }
+    const inv = cat && g ? inventoryMap(g, cat) : new Map();
+    const checkedTotal = favs.filter(isChecked).length;
+
     const groups = favs.length
       ? cat
         ? groupFavorites(favs, cat)
@@ -1060,10 +1202,23 @@
       : [];
     panelGroups = groups;
 
+    const groupKeys = new Set(groups.map(groupKeyOf));
+    for (const k of knownGroups) if (!groupKeys.has(k)) knownGroups.delete(k);
+    for (const k of collapsedGroups) if (!groupKeys.has(k)) collapsedGroups.delete(k);
+
+    // 新出现的组：全勾选默认折叠，否则默认展开
+    for (const grp of groups) {
+      const key = groupKeyOf(grp);
+      if (knownGroups.has(key)) continue;
+      knownGroups.add(key);
+      if (groupCheckState(grp).checked) collapsedGroups.add(key);
+      else collapsedGroups.delete(key);
+    }
+
     const clearArmed = Date.now() < clearArmUntil;
     let html = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap;">
         <b style="font-size:15px;">🐟 渔舍收藏</b>
-        <span style="opacity:.6;font-size:12px;">${groups.length} 组 · ${favs.length} 项</span>
+        <span style="opacity:.6;font-size:12px;">${groups.length} 组 · ${favs.length} 项 · 已收集 ${checkedTotal}</span>
         <span style="flex:1;"></span>
         <button type="button" data-clear-all="1" style="${PANEL_DANGER}">${clearArmed ? "再点一次确认清空" : "清空全部"}</button>
         <span data-panel-close="1" title="关闭" style="cursor:pointer;opacity:.6;font-size:14px;padding:0 2px;">✕</span>
@@ -1076,22 +1231,30 @@
         </div>`;
     } else {
       groups.forEach((grp, gi) => {
-        const collapseKey = grp.label;
-        const open = !collapsedGroups.has(collapseKey);
+        const key = groupKeyOf(grp);
+        const open = !collapsedGroups.has(key);
+        const st = groupCheckState(grp);
         const total = grp.items.reduce((s, f) => s + (Number(f.count) || 0), 0);
-        html += `<div style="margin:10px 0;border:1px solid rgba(250,204,21,.18);border-radius:10px;overflow:hidden;">
+        html += `<div style="margin:10px 0;border:1px solid rgba(250,204,21,.18);border-radius:10px;overflow:hidden;${st.checked ? "opacity:.75;" : ""}">
           <div data-group-head="${gi}" style="display:flex;align-items:center;gap:8px;padding:7px 10px;cursor:pointer;background:rgba(250,204,21,.06);">
+            <input type="checkbox" data-check-group="${gi}"${st.checked ? " checked" : ""}
+              title="整组标记为已收集" style="accent-color:#facc15;width:14px;height:14px;margin:0;cursor:pointer;">
             <span style="opacity:.7;">${open ? "▾" : "▸"}</span>
-            <b>${esc(grp.label)}</b>
-            <span style="opacity:.55;font-size:11px;">${grp.items.length} 项 · 合计 ${fmt(total)}</span>
+            <b style="${st.checked ? "text-decoration:line-through;" : ""}">${esc(grp.label)}</b>
+            <span style="opacity:.55;font-size:11px;">已 ${st.count}/${grp.items.length} · 合计 ${fmt(total)}</span>
             <span style="flex:1;"></span>
             <button type="button" data-del-group="${gi}" style="${PANEL_DANGER}">删除整组</button>
           </div>
-          ${open ? grp.items.map(panelRow).join("") : ""}
+          ${open ? grp.items.map((f) => panelRow(f, inv, cat)).join("") : ""}
         </div>`;
       });
     }
     panel.innerHTML = html;
+    for (const el of panel.querySelectorAll("[data-check-group]")) {
+      const gi = Number(el.dataset.checkGroup);
+      const grp = panelGroups[gi];
+      if (grp) el.indeterminate = groupCheckState(grp).some;
+    }
     panel.scrollTop = scrollTop;
   }
 
@@ -1150,6 +1313,8 @@
         try {
           localStorage.removeItem(FAV_LS);
         } catch {}
+        checkedItems.clear();
+        persistChecks();
         clearArmUntil = 0;
         lastFavJson = null;
         renderPanel(true);
@@ -1176,6 +1341,8 @@
       const items = favs.filter((f) => names.has(f.name));
       if (!items.length) return;
       if (confirm(`删除「${grp.label}」整组 ${items.length} 项收藏？`)) {
+        for (const f of items) checkedItems.delete(favKey(f));
+        persistChecks();
         saveFavs(favs.filter((f) => !names.has(f.name)));
         lastFavJson = null;
         renderPanel(true);
@@ -1183,10 +1350,42 @@
       return;
     }
 
+    const checkGroup = t.closest("[data-check-group]");
+    if (checkGroup) {
+      ev.stopPropagation();
+      const gi = Number(checkGroup.dataset.checkGroup);
+      const grp = panelGroups[gi];
+      if (!grp) return;
+      const on = !groupCheckState(grp).checked;
+      for (const f of grp.items) setChecked(f, on);
+      const key = groupKeyOf(grp);
+      if (on) collapsedGroups.add(key);
+      else collapsedGroups.delete(key);
+      renderPanel(true);
+      return;
+    }
+
+    const checkItem = t.closest("[data-check-item]");
+    if (checkItem) {
+      ev.stopPropagation();
+      const f = favByKey(checkItem.dataset.checkItem);
+      if (!f) return;
+      setChecked(f, !isChecked(f));
+      const grp = panelGroups.find((gr) => gr.items.some((x) => favKey(x) === favKey(f)));
+      if (grp) {
+        const key = groupKeyOf(grp);
+        if (groupCheckState(grp).checked) collapsedGroups.add(key);
+        else collapsedGroups.delete(key);
+      }
+      renderPanel(true);
+      return;
+    }
+
     const head = t.closest("[data-group-head]");
-    if (head && !t.closest("button")) {
+    if (head && !t.closest("input, button")) {
       const gi = Number(head.dataset.groupHead);
-      const key = panelGroups[gi]?.label ?? String(gi);
+      const grp = panelGroups[gi];
+      const key = grp ? groupKeyOf(grp) : String(gi);
       if (collapsedGroups.has(key)) collapsedGroups.delete(key);
       else collapsedGroups.add(key);
       renderPanel(true);
@@ -1218,6 +1417,8 @@
       const key = del.dataset.favDel;
       const f = favByKey(key);
       if (!f) return;
+      checkedItems.delete(key);
+      persistChecks();
       saveFavs(loadFavs().filter((x) => favKey(x) !== key));
       lastFavJson = null;
       renderPanel(true);
@@ -1280,7 +1481,15 @@
     mergeFavs,
     collectGoals,
     collectCostRows,
+    isChecked,
+    setChecked,
+    groupCheckState,
+    groupKeyOf,
+    needOf,
+    haveOf,
+    autoCheckCollected,
     FAV_LS,
+    CHECK_LS,
     FAV_MAX,
   };
 
@@ -1317,7 +1526,7 @@
     setInterval(tick, 1200);
     tick();
     ensureApiData();
-    console.log(`${TAG} v1.4.0 已启动`);
+    console.log(`${TAG} v1.6.0 已启动`);
   }
 
   if (document.readyState === "loading") {

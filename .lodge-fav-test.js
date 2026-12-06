@@ -464,6 +464,51 @@ eq(capped.length, 200, "收藏上限 200");
 eq(capped[0].id, 999, "本次来源的新项优先保留");
 eq(res.dropped, 51, "超限丢弃数量正确");
 
+// ---- 收集勾选状态 ----
+const checkA = { kind: "Gathering", id: 21, prof: "Logging", name: "原木", count: 10 };
+const checkB = { kind: "Crafting", id: 11, prof: "Artisan", name: "木板", count: 5 };
+const checkGroup = { label: "木板", items: [checkA, checkB] };
+api.setChecked(checkA, true);
+eq(api.isChecked(checkA), true, "单项勾选写入状态");
+let cs = api.groupCheckState(checkGroup);
+eq(cs.count, 1, "分组已勾选数量");
+ok(cs.some && !cs.checked, "部分勾选为不确定状态");
+api.setChecked(checkB, true);
+cs = api.groupCheckState(checkGroup);
+ok(cs.checked && !cs.some, "全部勾选后分组为已完成");
+ok(JSON.parse(storage.get(api.CHECK_LS)).includes("Gathering|21"), "勾选状态持久化到 localStorage");
+api.setChecked(checkA, false);
+cs = api.groupCheckState(checkGroup);
+ok(!cs.checked && cs.some, "取消一项后回到不确定状态");
+api.setChecked(checkB, false);
+eq(api.groupCheckState(checkGroup).count, 0, "全部取消后计数归零");
+eq(api.groupKeyOf(checkGroup), "Crafting|11~Gathering|21", "分组键按材料键稳定排序");
+
+// ---- 自动勾选已收集 ----
+const richBirch = {
+  ...birchStore,
+  inventory: [
+    { itemId: 2, name: null, quantity: 40, enhancementLevel: 0 },
+    { itemId: 10009, name: null, quantity: 50, enhancementLevel: 0 },
+  ],
+};
+const autoA = { kind: "Gathering", id: 200, prof: "Logging", name: "桦木", count: 35, need: 35 };
+const autoB = { kind: "Crafting", id: 9, prof: "Artisan", name: "桦木板", count: 25, need: 50 };
+const autoC = { kind: "Crafting", id: 2, prof: "Artisan", name: "桦木棍", count: 30, need: 60 };
+for (const f of [autoA, autoB, autoC]) api.setChecked(f, false);
+const autoCount = api.autoCheckCollected([autoA, autoB, autoC], birchCat, richBirch);
+eq(autoCount, 2, "库存够的项目自动勾选（桦木 40≥35、桦木板 50≥50）");
+ok(api.isChecked(autoA), "桦木库存足够自动勾选");
+ok(api.isChecked(autoB), "桦木板库存足够自动勾选");
+ok(!api.isChecked(autoC), "桦木棍库存 0、需求 60，不自动勾选");
+
+// 旧数据没有 need 时按次数 × 每次产量估算
+const legacyAuto = { kind: "Gathering", id: 200, prof: "Logging", name: "桦木", count: 2 };
+api.setChecked(legacyAuto, false);
+const legacyCount = api.autoCheckCollected([legacyAuto], birchCat, richBirch);
+eq(legacyCount, 1, "旧数据按次数估算后自动勾选");
+for (const f of [autoA, autoB, autoC, legacyAuto]) api.setChecked(f, false);
+
 // ---- 独立存储 ----
 eq(api.FAV_LS, "fishidle-lodge-fav.items", "使用独立收藏键");
 storage.set("fishidle-hud.favorites", JSON.stringify([{ kind: "Crafting", id: 777, prof: "Smithing", name: "HUD 项", count: 1 }]));
