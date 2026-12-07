@@ -353,6 +353,43 @@ const apiOnlyCat = api.buildCatalog(
 );
 ok(apiOnlyCat.recipeByName.has("桦木板"), "缺失配方可由 /api/recipes 补全");
 
+// ---- 蚕茧 → 蚕丝 → 丝绸：原料数量必须用官方配方补全 ----
+const silkStore = {
+  inventory: [],
+  craftingRecipes: [
+    {
+      id: 24, profession: "Tailoring", craftedItemId: 10024, craftedItemName: "蚕丝",
+      resultQuantity: 3, ingredients: [{ itemId: 31 }], // 只有 itemId，没有 quantity
+    },
+    {
+      id: 31, profession: "Tailoring", craftedItemId: 10031, craftedItemName: "丝绸",
+      resultQuantity: 2, ingredients: [{ itemId: 10024 }], // 只有 itemId，没有 quantity
+    },
+  ],
+  resources: [{ id: 310, itemId: 31, name: null, skillType: "Gathering", baseYield: 1, locationId: 3 }],
+};
+const silkApi = {
+  nameById: new Map([
+    [31, "蚕茧"],
+    [10024, "蚕丝"],
+    [10031, "丝绸"],
+  ]),
+  recipes: [
+    { recipeId: 24, profession: "Tailoring", resultItemId: 10024, resultQuantity: 3, ingredients: [{ itemId: 31, quantity: 2 }] },
+    { recipeId: 31, profession: "Tailoring", resultItemId: 10031, resultQuantity: 2, ingredients: [{ itemId: 10024, quantity: 3 }] },
+  ],
+};
+const silkCat = api.buildCatalog(silkStore, silkApi);
+const silkRows = api.computeChain([{ name: "丝绸", qty: 1000 }], silkStore, silkCat);
+eq(silkRows.find((r) => r.name === "蚕丝")?.net, 1500, "1000 丝绸需要 1500 蚕丝");
+eq(silkRows.find((r) => r.name === "蚕茧")?.net, 1000, "1500 蚕丝需要 1000 蚕茧");
+
+const silkNoApiRows = api.computeChain([{ name: "丝绸", qty: 1000 }], silkStore, api.buildCatalog(silkStore));
+ok(
+  (silkNoApiRows.find((r) => r.name === "蚕茧")?.net ?? 0) !== 1000,
+  "不补数量时基础蚕茧会算错（旧问题）"
+);
+
 // ---- 渔舍 cost-row 解析 ----
 function textEl(text) {
   return { textContent: text };
@@ -495,19 +532,37 @@ const richBirch = {
 const autoA = { kind: "Gathering", id: 200, prof: "Logging", name: "桦木", count: 35, need: 35 };
 const autoB = { kind: "Crafting", id: 9, prof: "Artisan", name: "桦木板", count: 25, need: 50 };
 const autoC = { kind: "Crafting", id: 2, prof: "Artisan", name: "桦木棍", count: 30, need: 60 };
-for (const f of [autoA, autoB, autoC]) api.setChecked(f, false);
+for (const f of [autoA, autoB, autoC]) api.clearChecked(f);
 const autoCount = api.autoCheckCollected([autoA, autoB, autoC], birchCat, richBirch);
 eq(autoCount, 2, "库存够的项目自动勾选（桦木 40≥35、桦木板 50≥50）");
 ok(api.isChecked(autoA), "桦木库存足够自动勾选");
 ok(api.isChecked(autoB), "桦木板库存足够自动勾选");
 ok(!api.isChecked(autoC), "桦木棍库存 0、需求 60，不自动勾选");
 
+// 库存被消耗后，自动勾选要撤销
+const poorBirch = { ...richBirch, inventory: [] };
+api.autoCheckCollected([autoA, autoB, autoC], birchCat, poorBirch);
+ok(!api.isChecked(autoA) && !api.isChecked(autoB), "库存不足时撤销之前的自动勾选");
+
+// 手动取消后记录 skip，下次不再自动勾
+api.autoCheckCollected([autoA, autoB], birchCat, richBirch);
+api.setChecked(autoA, false);
+api.autoCheckCollected([autoA, autoB], birchCat, richBirch);
+ok(!api.isChecked(autoA), "手动取消后不再自动勾选");
+ok(api.isChecked(autoB), "其他自动勾选项不受影响");
+
+// 手动勾选优先，不因库存不足被撤销
+api.clearChecked(autoC);
+api.setChecked(autoC, true);
+api.autoCheckCollected([autoC], birchCat, poorBirch);
+ok(api.isChecked(autoC), "手动勾选不因库存不足被撤销");
+
 // 旧数据没有 need 时按次数 × 每次产量估算
 const legacyAuto = { kind: "Gathering", id: 200, prof: "Logging", name: "桦木", count: 2 };
-api.setChecked(legacyAuto, false);
+api.clearChecked(legacyAuto);
 const legacyCount = api.autoCheckCollected([legacyAuto], birchCat, richBirch);
 eq(legacyCount, 1, "旧数据按次数估算后自动勾选");
-for (const f of [autoA, autoB, autoC, legacyAuto]) api.setChecked(f, false);
+for (const f of [autoA, autoB, autoC, legacyAuto]) api.clearChecked(f);
 
 // ---- 独立存储 ----
 eq(api.FAV_LS, "fishidle-lodge-fav.items", "使用独立收藏键");

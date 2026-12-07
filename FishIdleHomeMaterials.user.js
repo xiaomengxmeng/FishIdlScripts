@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 渔舍一键收藏
 // @namespace    fishidle-lodge-fav
-// @version      1.6.0
-// @description  渔舍一键收藏：材料/整组可勾选记录已收集；打开面板时按背包和当前渔舍进度自动勾选已收集项；全勾选的组默认折叠、未全选默认展开。
+// @version      1.7.1
+// @description  渔舍一键收藏：用官方配方补全原料/产出数量；自动勾选只按背包判断，库存不足自动撤销，手动取消后不再反复勾选。
 // @author       ZDream03
 // @match        https://fishidle.com/game/*
 // @downloadURL  https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleHomeMaterials.user.js
@@ -202,20 +202,50 @@
       if (itemId != null && nameById?.has(itemId)) return nameById.get(itemId);
       return fallback ?? null;
     };
+    const qtyOf = (i) => {
+      const q = Number(i?.quantity ?? i?.count ?? i?.amount);
+      return Number.isFinite(q) && q > 0 ? q : null;
+    };
+
+    const apiById = new Map();
+    const apiByResult = new Map();
+    const apiByName = new Map();
+    for (const ar of api?.recipes ?? []) {
+      if (ar?.recipeId != null) apiById.set(ar.recipeId, ar);
+      if (ar?.resultItemId != null && !apiByResult.has(ar.resultItemId)) apiByResult.set(ar.resultItemId, ar);
+      const pn = nameOf(ar?.resultItemId, null);
+      if (pn && !apiByName.has(pn)) apiByName.set(pn, ar);
+    }
 
     const recipes = [];
     const recipeById = new Map();
     for (const r of g?.craftingRecipes ?? []) {
       if (!r || r.id == null || !recipeProf(r)) continue;
       const pid = craftedId(r);
+      const ar = apiById.get(r.id) ?? apiByResult.get(pid) ?? apiByName.get(craftedName(r)) ?? null;
+      // 官方配方优先：游戏 store 可能只给 itemId，不给数量
+      const ingredients = ar?.ingredients?.length
+        ? ar.ingredients.map((i) => ({
+            itemId: i.itemId,
+            name: nameOf(i.itemId, null),
+            quantity: qtyOf(i) ?? 1,
+          }))
+        : (r.ingredients ?? []).map((i) => {
+            const iid = i?.itemId ?? null;
+            return { ...i, itemId: iid, name: nameOf(iid, ingName(i)), quantity: qtyOf(i) ?? 1 };
+          });
+      const covered = new Set(ingredients.map((i) => i.itemId).filter((id) => id != null));
+      for (const i of r.ingredients ?? []) {
+        const iid = i?.itemId ?? null;
+        if (iid == null || covered.has(iid)) continue;
+        ingredients.push({ ...i, itemId: iid, name: nameOf(iid, ingName(i)), quantity: qtyOf(i) ?? 1 });
+      }
       const rec = {
         ...r,
         craftedItemId: pid,
         craftedItemName: nameOf(pid, craftedName(r)),
-        ingredients: (r.ingredients ?? []).map((i) => {
-          const iid = i?.itemId ?? null;
-          return { ...i, itemId: iid, name: nameOf(iid, ingName(i)), quantity: ingQty(i) };
-        }),
+        resultQuantity: Number(ar?.resultQuantity) || Number(r.resultQuantity) || 1,
+        ingredients,
       };
       recipes.push(rec);
       if (!recipeById.has(rec.id)) recipeById.set(rec.id, rec);
@@ -987,16 +1017,34 @@
   const favKey = (f) => `${f.kind}|${f.id}`;
 
   const CHECK_LS = "fishidle-lodge-fav.checks";
+  const AUTO_LS = "fishidle-lodge-fav.auto";
+  const SKIP_LS = "fishidle-lodge-fav.skips";
   const checkedItems = new Set();
-  try {
-    for (const k of JSON.parse(localStorage.getItem(CHECK_LS) || "[]")) {
-      if (typeof k === "string") checkedItems.add(k);
-    }
-  } catch {}
+  const autoChecked = new Set();
+  const autoSkipped = new Set();
+  const loadSet = (key) => {
+    const out = new Set();
+    try {
+      for (const k of JSON.parse(localStorage.getItem(key) || "[]")) {
+        if (typeof k === "string") out.add(k);
+      }
+    } catch {}
+    return out;
+  };
+  for (const k of loadSet(CHECK_LS)) checkedItems.add(k);
+  for (const k of loadSet(AUTO_LS)) autoChecked.add(k);
+  for (const k of loadSet(SKIP_LS)) autoSkipped.add(k);
 
   function persistChecks() {
     try {
       localStorage.setItem(CHECK_LS, JSON.stringify([...checkedItems]));
+    } catch {}
+  }
+
+  function persistAuto() {
+    try {
+      localStorage.setItem(AUTO_LS, JSON.stringify([...autoChecked]));
+      localStorage.setItem(SKIP_LS, JSON.stringify([...autoSkipped]));
     } catch {}
   }
 
@@ -1006,9 +1054,26 @@
 
   function setChecked(f, on) {
     const k = favKey(f);
-    if (on) checkedItems.add(k);
-    else checkedItems.delete(k);
+    if (on) {
+      checkedItems.add(k);
+      autoChecked.delete(k);
+      autoSkipped.delete(k);
+    } else {
+      checkedItems.delete(k);
+      autoChecked.delete(k);
+      autoSkipped.add(k);
+    }
     persistChecks();
+    persistAuto();
+  }
+
+  function clearChecked(f) {
+    const k = favKey(f);
+    checkedItems.delete(k);
+    autoChecked.delete(k);
+    autoSkipped.delete(k);
+    persistChecks();
+    persistAuto();
   }
 
   const groupKeyOf = (grp) => grp.items.map(favKey).sort().join("~");
@@ -1051,37 +1116,33 @@
     return inv.get(f.name) ?? 0;
   }
 
-  // 打开面板时：库存/当前渔舍进度已经满足需求的项目自动勾选
+  // 打开面板时按“背包数量 ≥ 需要件数”自动勾选；库存不足时撤销自动勾选
   function autoCheckCollected(favs, cat, g = getGameStore()) {
     if (!cat || !g) return 0;
     const inv = inventoryMap(g, cat);
-    let rows = [];
-    try {
-      rows = collectCostRows();
-    } catch {}
-    const doneNames = new Set(rows.filter((row) => row.gap <= 0).map((row) => row.name));
-    const srcKey = rows.length ? currentSourceKey(rows) : null;
     let changed = 0;
     for (const f of favs) {
-      if (isChecked(f)) continue;
-      // 只有“仅属于当前子建筑”的项目，才能直接按当前成本行的已备齐状态判断
-      const onlyCurrent =
-        srcKey &&
-        f.sources &&
-        Object.keys(f.sources).length === 1 &&
-        f.sources[srcKey] != null;
-      if (onlyCurrent && doneNames.has(f.name)) {
-        checkedItems.add(favKey(f));
-        changed++;
-        continue;
-      }
+      const key = favKey(f);
+      if (autoSkipped.has(key)) continue; // 用户手动取消过，不再自动勾
       const need = needOf(f, cat);
-      if (need > 0 && haveOf(f, cat, inv) >= need) {
-        checkedItems.add(favKey(f));
+      const qualifies = need > 0 && haveOf(f, cat, inv) >= need;
+      if (qualifies) {
+        if (!checkedItems.has(key)) {
+          checkedItems.add(key);
+          autoChecked.add(key);
+          changed++;
+        }
+      } else if (autoChecked.has(key)) {
+        // 之前自动勾过，但现在库存/需求不满足了
+        checkedItems.delete(key);
+        autoChecked.delete(key);
         changed++;
       }
     }
-    if (changed) persistChecks();
+    if (changed) {
+      persistChecks();
+      persistAuto();
+    }
     return changed;
   }
 
@@ -1144,6 +1205,8 @@
     const need = cat ? needOf(f, cat) : 0;
     const have = cat && inv ? haveOf(f, cat, inv) : 0;
     const hint = need > 0 ? `需 ${fmt(need)} 件，现有 ${fmt(have)} 件` : "标记为已收集";
+    const action = isGather ? "采集" : "制造";
+    const qtyText = need > 0 ? `需 ${fmt(need)} 件 · ${action} ${count} 次` : `合计 ${count} 次`;
     const sources = f.sources && typeof f.sources === "object" ? Object.entries(f.sources) : [];
     const detail = sources
       .map(([k, v]) => `${String(k).replace(/^facility:/, "子建筑·").replace(/^plan:/, "清单·").replace(/^lodge$/, "渔舍").replace(/^legacy$/, "旧版")} ${v}`)
@@ -1156,7 +1219,7 @@
           <b style="font-weight:600;${checked ? "text-decoration:line-through;" : ""}">${esc(f.name)}</b>
           <span style="font-size:10px;padding:1px 5px;border-radius:4px;margin-left:6px;background:${isGather ? "rgb(21,94,90)" : "rgb(75,85,99)"};">${isGather ? "采集" : "制造"}</span>
         </div>
-        <div title="${esc(detail)}" style="opacity:.75;font-variant-numeric:tabular-nums;">合计 ${count}${merged}</div>
+        <div title="${esc(detail)}" style="opacity:.75;font-variant-numeric:tabular-nums;">${qtyText}${merged}</div>
         <button type="button" data-fav-start="${esc(key)}" style="${PANEL_BTN}">▶ 开始</button>
         <button type="button" data-fav-queue="${esc(key)}" style="${PANEL_BTN}">＋ 入队</button>
         <button type="button" data-fav-del="${esc(key)}" style="${PANEL_DANGER}" title="删除这一项">✕</button>
@@ -1184,7 +1247,22 @@
         pruned = true;
       }
     }
-    if (pruned) persistChecks();
+    for (const k of autoChecked) {
+      if (!validKeys.has(k)) {
+        autoChecked.delete(k);
+        pruned = true;
+      }
+    }
+    for (const k of autoSkipped) {
+      if (!validKeys.has(k)) {
+        autoSkipped.delete(k);
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      persistChecks();
+      persistAuto();
+    }
 
     const g = getGameStore();
     const cat = g ? catalogFor(g) : null;
@@ -1234,14 +1312,13 @@
         const key = groupKeyOf(grp);
         const open = !collapsedGroups.has(key);
         const st = groupCheckState(grp);
-        const total = grp.items.reduce((s, f) => s + (Number(f.count) || 0), 0);
         html += `<div style="margin:10px 0;border:1px solid rgba(250,204,21,.18);border-radius:10px;overflow:hidden;${st.checked ? "opacity:.75;" : ""}">
           <div data-group-head="${gi}" style="display:flex;align-items:center;gap:8px;padding:7px 10px;cursor:pointer;background:rgba(250,204,21,.06);">
             <input type="checkbox" data-check-group="${gi}"${st.checked ? " checked" : ""}
               title="整组标记为已收集" style="accent-color:#facc15;width:14px;height:14px;margin:0;cursor:pointer;">
             <span style="opacity:.7;">${open ? "▾" : "▸"}</span>
             <b style="${st.checked ? "text-decoration:line-through;" : ""}">${esc(grp.label)}</b>
-            <span style="opacity:.55;font-size:11px;">已 ${st.count}/${grp.items.length} · 合计 ${fmt(total)}</span>
+            <span style="opacity:.55;font-size:11px;">已 ${st.count}/${grp.items.length} 项</span>
             <span style="flex:1;"></span>
             <button type="button" data-del-group="${gi}" style="${PANEL_DANGER}">删除整组</button>
           </div>
@@ -1314,7 +1391,10 @@
           localStorage.removeItem(FAV_LS);
         } catch {}
         checkedItems.clear();
+        autoChecked.clear();
+        autoSkipped.clear();
         persistChecks();
+        persistAuto();
         clearArmUntil = 0;
         lastFavJson = null;
         renderPanel(true);
@@ -1341,8 +1421,14 @@
       const items = favs.filter((f) => names.has(f.name));
       if (!items.length) return;
       if (confirm(`删除「${grp.label}」整组 ${items.length} 项收藏？`)) {
-        for (const f of items) checkedItems.delete(favKey(f));
+        for (const f of items) {
+          const k = favKey(f);
+          checkedItems.delete(k);
+          autoChecked.delete(k);
+          autoSkipped.delete(k);
+        }
         persistChecks();
+        persistAuto();
         saveFavs(favs.filter((f) => !names.has(f.name)));
         lastFavJson = null;
         renderPanel(true);
@@ -1418,7 +1504,10 @@
       const f = favByKey(key);
       if (!f) return;
       checkedItems.delete(key);
+      autoChecked.delete(key);
+      autoSkipped.delete(key);
       persistChecks();
+      persistAuto();
       saveFavs(loadFavs().filter((x) => favKey(x) !== key));
       lastFavJson = null;
       renderPanel(true);
@@ -1483,6 +1572,7 @@
     collectCostRows,
     isChecked,
     setChecked,
+    clearChecked,
     groupCheckState,
     groupKeyOf,
     needOf,
@@ -1526,7 +1616,7 @@
     setInterval(tick, 1200);
     tick();
     ensureApiData();
-    console.log(`${TAG} v1.6.0 已启动`);
+    console.log(`${TAG} v1.7.1 已启动`);
   }
 
   if (document.readyState === "loading") {
