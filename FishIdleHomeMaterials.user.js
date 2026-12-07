@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 渔舍一键收藏
 // @namespace    fishidle-lodge-fav
-// @version      1.9.4
-// @description  渔舍一键收藏：面板可关闭“自动勾选”并“重置勾选”，升级后重新获取全链条可从未勾选开始；每条成本行显示脚本计算的“还差 X / 已备齐”。
+// @version      1.9.5
+// @description  渔舍一键收藏：生产链分组按同类相邻排序（锻造→工匠→裁缝，同类按铜→铁、亚麻→丝绸的阶级），不新增模式按钮；成本行显示“还差 X”。
 // @author       ZDream03
 // @match        https://fishidle.com/game/*
 // @downloadURL  https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleHomeMaterials.user.js
@@ -337,6 +337,7 @@
       resources,
       nameById,
       idByName,
+      itemById: api?.itemById ?? null,
       recipeByName,
       lookup(name, itemId) {
         let recipe = null;
@@ -582,7 +583,40 @@
   /* ============================================================
      面板分组：按当前配方目录把收藏里的材料连成链。
      多个子建筑分批加入时，同一条链会自动合到一组。
+     组的顺序按“同类材料相邻”：采矿→锻造、伐木→工匠、采集→裁缝，同类内按阶级。
      ============================================================ */
+  const CATEGORY_ZH = {
+    Smithing: "锻造", Mining: "采矿",
+    Artisan: "工匠", Logging: "伐木",
+    Tailoring: "裁缝", Gathering: "采集",
+    Cooking: "烹饪", Fishing: "钓鱼",
+    Alchemy: "炼金", Enhancement: "强化",
+  };
+  const CATEGORY_ORDER = ["采矿", "锻造", "伐木", "工匠", "采集", "裁缝", "钓鱼", "烹饪", "炼金", "强化", "其他"];
+  const categoryRank = (label) => {
+    const i = CATEGORY_ORDER.indexOf(label);
+    return i < 0 ? CATEGORY_ORDER.length : i;
+  };
+
+  function favoriteCategory(f, cat) {
+    const hit = cat?.lookup?.(f.name, null) ?? {};
+    if (hit.recipe) return CATEGORY_ZH[recipeProf(hit.recipe)] ?? "其他";
+    if (hit.resource) return CATEGORY_ZH[hit.resource.skillType ?? hit.resource.gatheringSkill] ?? "其他";
+    return "其他";
+  }
+
+  function favoriteTier(f, cat) {
+    const hit = cat?.lookup?.(f.name, null) ?? {};
+    const id = hit.recipe ? craftedId(hit.recipe) : hit.resource?.itemId ?? null;
+    const item = id != null ? cat?.itemById?.get(id) : null;
+    return (
+      Number(item?.tier) ||
+      Number(hit.recipe?.craftedItemTier) ||
+      Number(hit.resource?.tier) ||
+      0
+    );
+  }
+
   function groupFavorites(favs, g) {
     const recipes = g?.recipes ?? g?.craftingRecipes ?? [];
     const recipeByName = new Map();
@@ -669,14 +703,25 @@
       );
       const depths = sorted.map((f) => depthOf(f.name));
       const maxDepth = Math.max(...depths);
-      const deepest = sorted.filter((f) => depthOf(f.name) === maxDepth).map((f) => f.name);
+      const deepestItems = sorted.filter((f) => depthOf(f.name) === maxDepth);
+      const categories = [...new Set(deepestItems.map((f) => favoriteCategory(f, g)))]
+        .sort((a, b) => categoryRank(a) - categoryRank(b));
+      const tiers = sorted.map((f) => favoriteTier(f, g)).filter((t) => t > 0);
       groups.push({
-        label: groupLabel(deepest.length ? deepest : sorted.map((f) => f.name)),
+        label: groupLabel(deepestItems.length ? deepestItems.map((f) => f.name) : sorted.map((f) => f.name)),
         depth: Math.min(...depths),
+        category: categories[0] ?? "其他",
+        tier: tiers.length ? Math.min(...tiers) : 999,
         items: sorted,
       });
     }
-    groups.sort((a, b) => a.depth - b.depth || a.label.localeCompare(b.label));
+    groups.sort(
+      (a, b) =>
+        categoryRank(a.category) - categoryRank(b.category) ||
+        a.tier - b.tier ||
+        a.depth - b.depth ||
+        a.label.localeCompare(b.label)
+    );
     return groups;
   }
 
@@ -1838,7 +1883,7 @@
     setInterval(tick, 1200);
     tick();
     ensureApiData();
-    console.log(`${TAG} v1.9.4 已启动`);
+    console.log(`${TAG} v1.9.5 已启动`);
   }
 
   if (document.readyState === "loading") {

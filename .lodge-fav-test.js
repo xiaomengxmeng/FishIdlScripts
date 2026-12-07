@@ -320,6 +320,50 @@ const sharedDyn = api.groupFavorites(
 eq(sharedDyn.length, 1, "铁锭和铁钉共用铁矿，仍合并为一组");
 eq(sharedDyn[0].items.map((f) => f.name).join(","), "铁钉,铁锭", "共用原料组按成品名显示");
 
+// 同类分组相邻：锻造（铜→铁）在裁缝（亚麻布→丝绸）之前
+const categoryStore = {
+  inventory: [],
+  craftingRecipes: [
+    { id: 15, profession: "Smithing", craftedItemId: 10015, craftedItemName: "铜锭", resultQuantity: 1, ingredients: [{ name: "铜矿石", quantity: 2 }] },
+    { id: 16, profession: "Smithing", craftedItemId: 10016, craftedItemName: "铁锭", resultQuantity: 1, ingredients: [{ name: "铁矿石", quantity: 2 }] },
+    { id: 30, profession: "Tailoring", craftedItemId: 10030, craftedItemName: "亚麻布", resultQuantity: 2, ingredients: [{ name: "亚麻线", quantity: 3 }] },
+    { id: 31, profession: "Tailoring", craftedItemId: 10031, craftedItemName: "丝绸", resultQuantity: 2, ingredients: [{ name: "蚕丝", quantity: 3 }] },
+  ],
+  resources: [
+    { id: 11, itemId: 11, name: "铜矿石", skillType: "Mining", tier: 1, baseYield: 3 },
+    { id: 12, itemId: 12, name: "铁矿石", skillType: "Mining", tier: 2, baseYield: 3 },
+    { id: 31, itemId: 31, name: "蚕茧", skillType: "Gathering", tier: 3, baseYield: 1 },
+  ],
+};
+const categoryApi = {
+  nameById: new Map([
+    [11, "铜矿石"], [12, "铁矿石"], [31, "蚕茧"],
+    [10015, "铜锭"], [10016, "铁锭"], [10030, "亚麻布"], [10031, "丝绸"],
+  ]),
+  itemById: new Map([
+    [10015, { itemId: 10015, name: "铜锭", tier: 1 }],
+    [10016, { itemId: 10016, name: "铁锭", tier: 2 }],
+    [10030, { itemId: 10030, name: "亚麻布", tier: 2 }],
+    [10031, { itemId: 10031, name: "丝绸", tier: 3 }],
+  ]),
+  recipes: [],
+};
+const categoryCat = api.buildCatalog(categoryStore, categoryApi);
+const categoryGroups = api.groupFavorites(
+  [
+    { kind: "Crafting", id: 31, prof: "Tailoring", name: "丝绸", count: 1, need: 1 },
+    { kind: "Crafting", id: 16, prof: "Smithing", name: "铁锭", count: 1, need: 1 },
+    { kind: "Crafting", id: 15, prof: "Smithing", name: "铜锭", count: 1, need: 1 },
+    { kind: "Crafting", id: 30, prof: "Tailoring", name: "亚麻布", count: 1, need: 1 },
+  ],
+  categoryCat
+);
+eq(
+  categoryGroups.map((g) => g.label).join(","),
+  "铜锭,铁锭,亚麻布,丝绸",
+  "同职业相邻，同类按阶级排序"
+);
+
 // ---- 桦木回归：配方原料只有 itemId、没有 name 时，用 /api/items 的 nameById 补全 ----
 const birchStore = {
   inventory: [{ itemId: 2, name: null, quantity: 5, enhancementLevel: 0 }],
