@@ -117,6 +117,26 @@ eq(api.gatherYield({ baseYield: 3 }), 3, "gatherYield 优先 baseYield");
 eq(api.gatherYield({ yieldMin: 2, yieldMax: 4 }), 3, "gatherYield 用区间中值");
 eq(api.gatherYield({}), 1, "gatherYield 兜底 1");
 
+// 概率产量：棉花可能一次只出 1 个，采集次数按 yieldMin 保底
+const cottonStore = {
+  inventory: [],
+  craftingRecipes: [],
+  resources: [{ id: 210, name: "棉花", itemId: 21, skillType: "Gathering", baseYield: 2, yieldMin: 1, yieldMax: 2 }],
+};
+const cottonCat = api.buildCatalog(cottonStore);
+eq(api.gatherYieldMin(cottonStore.resources[0]), 1, "棉花保底每次 1 个");
+eq(api.gatherYield(cottonStore.resources[0]), 1.5, "棉花平均每次 1.5 个");
+const cottonFav = api.favoriteFor({ name: "棉花", net: 780 }, cottonCat);
+eq(cottonFav.count, 780, "需 780 棉花，按保底 1 个/次 = 780 次");
+eq(
+  api.countOf({ ...cottonFav, count: 390, need: 780 }, cottonCat),
+  780,
+  "旧收藏的 390 次也会按 yieldMin 重新推导为 780 次"
+);
+const legacyCotton = { kind: "Gathering", id: 210, name: "棉花", count: 390 };
+eq(api.needOf(legacyCotton, cottonCat), 780, "旧次数按 baseYield 2 反推需要 780 件");
+eq(api.countOf(legacyCotton, cottonCat), 780, "旧收藏按保底 1 个/次重算为 780 次");
+
 // ---- 直接材料折算 ----
 const directIron = api.favoriteFor({ name: "铁锭", net: 10 }, cat);
 eq(directIron.kind, "Crafting", "铁锭收藏为制造");
@@ -284,7 +304,10 @@ eq(dynGroups.map((g) => g.label).join(" | "), "木板 / 木棍 | 亚麻布", "�
 eq(dynGroups.length, 2, "同时用到木材和亚麻的成品不会把两条链连成一组");
 eq(dynGroups[0].items.map((f) => f.name).join(","), "原木,木板,木棍", "动态木材组原料在前");
 eq(dynGroups[1].items.map((f) => f.name).join(","), "亚麻,亚麻线,亚麻布", "动态亚麻组原料在前");
-eq(api.currentSourceKey([{ name: "木板", req: 5 }]), "lodge", "无设施视图时来源为渔舍本体");
+const src1 = api.currentSourceKey([{ name: "木板", req: 5 }]);
+const src2 = api.currentSourceKey([{ name: "棉布", req: 10 }]);
+ok(src1.startsWith("plan:") && src2.startsWith("plan:"), "识别不到子建筑时用成本清单指纹");
+ok(src1 !== src2, "不同子建筑的成本清单不会互相覆盖");
 
 // 共用同一种原料仍然要合并成一组
 const sharedDyn = api.groupFavorites(
@@ -422,6 +445,29 @@ eq(domGoals[0].gap, 5, "缺口 = 需求 10 − 已存 3 − 背包 2");
 eq(domGoals[0].req, 10, "记录需求总量用于来源指纹");
 eq(api.collectCostRows(fakePanel).length, 3, "来源指纹使用全部成本行（含已备齐）");
 
+// 背包里的强化物品不能算作可提交材料
+const clothItemId = 12001;
+const clothApi = { nameById: new Map([[clothItemId, "棉布长袍"]]), recipes: [] };
+const clothStore = {
+  inventory: [
+    { itemId: clothItemId, name: null, quantity: 5, enhancementLevel: 1 },
+    { itemId: clothItemId, name: null, quantity: 2, enhancementLevel: 0 },
+  ],
+  craftingRecipes: [],
+  resources: [],
+};
+const clothCat = api.buildCatalog(clothStore, clothApi);
+const clothPanel = {
+  querySelectorAll: () => [fakeRow({ name: "棉布长袍", progress: "0/4", owned: "5" })],
+};
+const oldQuery = sandbox.document.querySelector;
+sandbox.document.querySelector = (sel) =>
+  sel === "#app"
+    ? { __vue_app__: { config: { globalProperties: { $pinia: { _s: new Map([["game", clothStore]]) } } } } }
+    : null;
+eq(api.collectCostRows(clothPanel, clothCat)[0].gap, 2, "强化物品不计入，未强化 2 个，缺口 2");
+sandbox.document.querySelector = oldQuery;
+
 // ---- 收藏合并：同来源替换，跨来源累加 ----
 storage.clear();
 api.saveFavs([{ kind: "Crafting", id: 10, prof: "Smithing", name: "旧铁锭", count: 1 }]);
@@ -556,6 +602,13 @@ api.clearChecked(autoC);
 api.setChecked(autoC, true);
 api.autoCheckCollected([autoC], birchCat, poorBirch);
 ok(api.isChecked(autoC), "手动勾选不因库存不足被撤销");
+
+// 关闭自动勾选后不再自动勾
+api.clearChecked(autoA);
+api.setAutoCheck(false);
+eq(api.autoCheckCollected([autoA], birchCat, richBirch), 0, "关闭自动勾选后不再自动勾");
+api.setAutoCheck(true);
+api.clearChecked(autoA);
 
 // 旧数据没有 need 时按次数 × 每次产量估算
 const legacyAuto = { kind: "Gathering", id: 200, prof: "Logging", name: "桦木", count: 2 };

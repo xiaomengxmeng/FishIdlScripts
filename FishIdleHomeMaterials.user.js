@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FishIdle 渔舍一键收藏
 // @namespace    fishidle-lodge-fav
-// @version      1.7.1
-// @description  渔舍一键收藏：用官方配方补全原料/产出数量；自动勾选只按背包判断，库存不足自动撤销，手动取消后不再反复勾选。
+// @version      1.9.4
+// @description  渔舍一键收藏：面板可关闭“自动勾选”并“重置勾选”，升级后重新获取全链条可从未勾选开始；每条成本行显示脚本计算的“还差 X / 已备齐”。
 // @author       ZDream03
 // @match        https://fishidle.com/game/*
 // @downloadURL  https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleHomeMaterials.user.js
@@ -21,6 +21,22 @@
   const BAR_ID = "fh-lodge-fav-bar";
   const NAV_ID = "fh-lodge-fav-nav";
   const PANEL_ID = "fh-lodge-fav-panel";
+  const ENABLED_LS = "fishidle-lodge-fav.enabled";
+  let enabled = (() => {
+    try {
+      return localStorage.getItem(ENABLED_LS) !== "0";
+    } catch {
+      return true;
+    }
+  })();
+  const AUTOCHECK_LS = "fishidle-lodge-fav.autocheck";
+  let autoCheckEnabled = (() => {
+    try {
+      return localStorage.getItem(AUTOCHECK_LS) !== "0";
+    } catch {
+      return true;
+    }
+  })();
 
   if (window[API_NAME]) return;
 
@@ -187,11 +203,22 @@
   };
 
   function gatherYield(r) {
+    const lo = Number(r?.yieldMin), hi = Number(r?.yieldMax);
+    if (Number.isFinite(lo) && Number.isFinite(hi) && hi > 0 && lo > 0) return (lo + hi) / 2;
     const base = Number(r?.baseYield);
     if (Number.isFinite(base) && base > 0) return base;
-    const lo = Number(r?.yieldMin), hi = Number(r?.yieldMax);
-    if (Number.isFinite(lo) && Number.isFinite(hi) && hi > 0 && lo >= 0) return Math.max(0.1, (lo + hi) / 2);
     if (Number.isFinite(hi) && hi > 0) return hi;
+    return 1;
+  }
+
+  // 保底每次产量：用来算“至少采多少次才够”
+  function gatherYieldMin(r) {
+    const lo = Number(r?.yieldMin);
+    if (Number.isFinite(lo) && lo > 0) return lo;
+    const base = Number(r?.baseYield);
+    if (Number.isFinite(base) && base > 0) return base;
+    const hi = Number(r?.yieldMax);
+    if (Number.isFinite(hi) && hi > 0) return Math.max(1, Math.ceil(hi / 2));
     return 1;
   }
 
@@ -346,7 +373,7 @@
         id: resource.id,
         prof: resource.skillType ?? resource.gatheringSkill,
         name: row.name,
-        count: Math.max(1, Math.ceil(row.net / gatherYield(resource))),
+        count: Math.max(1, Math.ceil(row.net / gatherYieldMin(resource))),
         need: Math.max(0, Math.round(row.net)),
       };
     }
@@ -750,27 +777,44 @@
      ============================================================ */
   function activePanel() {
     const panels = [...document.querySelectorAll(".lodge-panel")];
+    let best = null;
+    let bestArea = 0;
     let fallback = null;
     for (const p of panels) {
       if (!p.querySelector(".block-costs .cost-row")) continue;
       if (!fallback) fallback = p;
+      try {
+        const style = getComputedStyle(p);
+        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") continue;
+      } catch {}
       const r = p.getBoundingClientRect?.();
-      if ((r && (r.width > 0 || r.height > 0)) || p.offsetParent) return p;
+      if (!r || r.width < 20 || r.height < 20) continue;
+      if (r.bottom <= 0 || r.top >= innerHeight) continue;
+      const area = Math.min(r.width, innerWidth) * Math.min(r.height, innerHeight);
+      // 子建筑详情优先，避免主建筑面板面积更大时被误选
+      const weight = p.querySelector(".block--facility") ? 4 : 1;
+      const score = area * weight;
+      if (score > bestArea) {
+        best = p;
+        bestArea = score;
+      }
     }
-    return fallback;
+    return best ?? fallback;
   }
 
   function rowInfo(row) {
     const progress = row.querySelector(".cost-progress")?.textContent ?? "";
     const pn = numsIn(progress);
-    const owned = parseNum(row.querySelector(".cost-owned")?.textContent ?? "");
+    const ownedDom = parseNum(row.querySelector(".cost-owned")?.textContent ?? "");
     if (pn.length >= 2) {
       const req = pn[1];
-      const gap = req - pn[0] - (Number.isFinite(owned) ? owned : 0);
-      if (Number.isFinite(gap)) return { gap: Math.max(0, Math.round(gap)), req };
+      const dep = pn[0];
+      const owned = Number.isFinite(ownedDom) ? ownedDom : 0;
+      const gap = Math.max(0, Math.round(req - dep - owned));
+      return { gap, req, dep, owned };
     }
     // 没有可解析的进度条时按 0 处理
-    return { gap: 0, req: null };
+    return { gap: 0, req: null, dep: 0, owned: 0 };
   }
 
   function costName(row) {
@@ -780,26 +824,47 @@
       .trim();
   }
 
-  function collectCostRows(panel = activePanel()) {
+  function collectCostRows(panel = activePanel(), cat = null) {
     if (!panel) return [];
     const out = [];
+    const inv = cat ? getGameStore()?.inventory ?? [] : [];
     for (const row of panel.querySelectorAll(".block-costs .cost-row")) {
       const name = costName(row);
       if (!name || /金币|gold/i.test(name)) continue;
+      // 同一面板里可能同时存在多个子建筑的隐藏成本行，跳过不可见的
+      const rect = row.getBoundingClientRect?.();
+      if (rect && (rect.width < 2 || rect.height < 2)) continue;
+      try {
+        const s = getComputedStyle(row);
+        if (s.display === "none" || s.visibility === "hidden") continue;
+      } catch {}
       const info = rowInfo(row);
-      out.push({ name, gap: info.gap, req: info.req });
+      let owned = info.owned;
+      // 用真实背包数量替代界面上的“背包 X”，并排除强化过的物品
+      if (cat && info.req != null) {
+        const itemId = cat.idByName?.get(name);
+        let matched = false;
+        let sum = 0;
+        for (const it of inv) {
+          const same = itemId != null ? it.itemId === itemId : it.name === name;
+          if (!same) continue;
+          matched = true;
+          if ((it.enhancementLevel ?? 0) === 0) sum += Number(it.quantity) || 0;
+        }
+        if (matched) owned = sum;
+      }
+      const gap = info.req != null ? Math.max(0, Math.round(info.req - info.dep - owned)) : 0;
+      out.push({ row, name, gap, req: info.req, dep: info.dep, owned });
     }
     return out;
   }
 
-  function collectGoals(panel = activePanel()) {
-    return collectCostRows(panel).filter((row) => row.gap > 0);
+  function collectGoals(panel = activePanel(), cat = null) {
+    return collectCostRows(panel, cat).filter((row) => row.gap > 0);
   }
 
   // 当前成本页属于哪个子建筑：优先用设施图标/名称，退回完整的“需求清单”指纹
   function currentSourceKey(rows) {
-    const facilityView = !!document.querySelector(".lodge-content .block--facility");
-    if (!facilityView) return "lodge";
     const card =
       document.querySelector(".lodge-panel button.side-card--facility.active") ??
       document.querySelector(".lodge-panel .side-card--facility.active");
@@ -814,9 +879,25 @@
         .trim();
       if (name) return `facility:${name}`;
     }
-    // 用全部成本行（含已备齐）做指纹，输入材料过程中不会变
+    // 识别不到子建筑时按成本清单区分主建筑/不同子建筑，避免互相覆盖
     const fp = rows.map((g) => `${g.name}:${g.req ?? "?"}`).sort().join("|");
     return `plan:${fp}`;
+  }
+
+  function activeSourceLabel() {
+    const card =
+      document.querySelector(".lodge-panel button.side-card--facility.active") ??
+      document.querySelector(".lodge-panel .side-card--facility.active");
+    if (!card) return "主建筑";
+    const name = (card.querySelector(".side-card-name, .side-card-title, .name")?.textContent ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (name) return name;
+    const icon = [...card.querySelectorAll("use")]
+      .map((u) => u.getAttribute("xlink:href") ?? u.getAttribute("href") ?? "")
+      .map((h) => h.match(/(?:svg-icon:|#icon-)([A-Za-z]+)/i)?.[1] ?? null)
+      .find(Boolean);
+    return icon ? `子建筑·${icon}` : "子建筑";
   }
 
   /* ============================================================
@@ -837,6 +918,7 @@
   function barHtml() {
     return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <b style="font-size:12px;color:#facc15;">⭐ 渔舍一键收藏</b>
+        <span class="fh-lf-source" style="font-size:11px;opacity:.7;"></span>
         <span class="fh-lf-info" style="font-size:11px;opacity:.7;"></span>
         <span style="flex:1;"></span>
         <button type="button" data-fh-lf="direct" style="${BTN_CSS}"
@@ -888,13 +970,43 @@
     const info = bar.querySelector(".fh-lf-info");
     if (info) {
       const total = goals.reduce((s, x) => s + x.gap, 0);
-      info.textContent = goals.length ? `缺口 ${goals.length} 项 · 约 ${fmt(total)} 件` : "当前升级材料已备齐";
+      const text = goals.length ? `缺口 ${goals.length} 项 · 约 ${fmt(total)} 件` : "当前升级材料已备齐";
+      if (info.textContent !== text) info.textContent = text;
     }
     const off = !goals.length;
     for (const b of bar.querySelectorAll("[data-fh-lf]")) {
       b.disabled = off;
       b.style.opacity = off ? ".45" : "1";
       b.style.cursor = off ? "default" : "pointer";
+    }
+  }
+
+  function renderRowGaps(panel, cat) {
+    if (!panel) return;
+    const infos = collectCostRows(panel, cat);
+    const seen = new Set();
+    for (const info of infos) {
+      const row = info.row;
+      if (!row) continue;
+      seen.add(row);
+      let el = row.querySelector(".fh-lf-row-gap");
+      if (!el) {
+        el = document.createElement("span");
+        el.className = "fh-lf-row-gap";
+        el.style.cssText = "font-weight:700;white-space:nowrap;margin-left:6px;font-size:11px;";
+        const meta = row.querySelector(".cost-meta");
+        if (meta) meta.appendChild(el);
+        else row.appendChild(el);
+      }
+      const text = info.gap > 0 ? `还差 ${fmt(info.gap)}` : "已备齐";
+      if (el.textContent !== text) el.textContent = text;
+      const color = info.gap > 0 ? "#e8b45a" : "#7fd4a0";
+      if (el.style.color !== color) el.style.color = color;
+      const title = `需求 ${info.req ?? "?"} − 已存 ${info.dep ?? "?"} − 背包 ${info.owned ?? "?"}`;
+      if (el.title !== title) el.title = title;
+    }
+    for (const el of panel.querySelectorAll(".fh-lf-row-gap")) {
+      if (!seen.has(el.closest(".cost-row"))) el.remove();
     }
   }
 
@@ -915,7 +1027,7 @@
 
   let favRunning = false;
   async function run(mode, bar) {
-    if (favRunning) return;
+    if (!enabled || favRunning) return;
     favRunning = true;
     try {
       const g = getGameStore();
@@ -933,15 +1045,15 @@
       const api = await ensureApiData().catch(() => null);
       const apiFailed = !api;
 
-      const rows = collectCostRows();
+      const live = getGameStore() ?? g;
+      const cat = catalogFor(live);
+      const rows = collectCostRows(undefined, cat);
       const goals = rows.filter((row) => row.gap > 0);
       if (!goals.length) {
         setMsg(bar, "当前没有材料缺口，不需要收藏。", "warn");
         return;
       }
 
-      const live = getGameStore() ?? g;
-      const cat = catalogFor(live);
       const canonicalGoals = goals.map((gl) => {
         const id = cat.idByName?.get(gl.name) ?? gl.itemId ?? null;
         const name = (id != null ? cat.nameById?.get(id) : null) ?? gl.name;
@@ -979,12 +1091,28 @@
   }
 
   function tick() {
+    if (!enabled) {
+      document.getElementById(BAR_ID)?.remove();
+      for (const el of document.querySelectorAll(".fh-lf-row-gap")) el.remove();
+      installNav();
+      if (panel) renderPanel(false);
+      return;
+    }
     const lodgePanel = activePanel();
+    const g = getGameStore();
+    const cat = g ? catalogFor(g) : null;
     if (!lodgePanel) {
       document.getElementById(BAR_ID)?.remove();
     } else {
       const bar = ensureBar(lodgePanel);
-      setInfo(bar, collectGoals(lodgePanel));
+      const srcText = `当前：${activeSourceLabel()}`;
+      const src = bar.querySelector(".fh-lf-source");
+      if (src && src.textContent !== srcText) src.textContent = srcText;
+      setInfo(bar, collectGoals(lodgePanel, cat));
+      renderRowGaps(lodgePanel, cat);
+    }
+    for (const el of document.querySelectorAll(".fh-lf-row-gap")) {
+      if (!lodgePanel || !lodgePanel.contains(el)) el.remove();
     }
     installNav();
     if (panel) renderPanel(false);
@@ -1093,8 +1221,23 @@
     if (Number.isFinite(n) && n > 0 && needCount >= srcCount) return n;
     const hit = cat?.lookup?.(f.name, null) ?? {};
     if (hit.recipe) return Math.max(1, Math.ceil((Number(f.count) || 0) * resultQty(hit.recipe)));
-    if (hit.resource) return Math.max(1, Math.ceil((Number(f.count) || 0) * gatherYield(hit.resource)));
+    if (hit.resource) {
+      // 旧收藏的次数是按 baseYield 算的，用 baseYield 反推需要件数
+      const base = Number(hit.resource.baseYield);
+      const per = Number.isFinite(base) && base > 0 ? base : gatherYield(hit.resource);
+      return Math.max(1, Math.ceil((Number(f.count) || 0) * per));
+    }
     return 0;
+  }
+
+  // 面板/启动用的次数：采集按 yieldMin 保底，制造按 resultQuantity
+  function countOf(f, cat) {
+    const need = needOf(f, cat);
+    if (!(need > 0)) return Math.max(1, Number(f.count) || 1);
+    const hit = cat?.lookup?.(f.name, null) ?? {};
+    if (hit.recipe) return Math.max(1, Math.ceil(need / resultQty(hit.recipe)));
+    if (hit.resource) return Math.max(1, Math.ceil(need / gatherYieldMin(hit.resource)));
+    return Math.max(1, Number(f.count) || 1);
   }
 
   function inventoryMap(g, cat) {
@@ -1118,7 +1261,7 @@
 
   // 打开面板时按“背包数量 ≥ 需要件数”自动勾选；库存不足时撤销自动勾选
   function autoCheckCollected(favs, cat, g = getGameStore()) {
-    if (!cat || !g) return 0;
+    if (!autoCheckEnabled || !cat || !g) return 0;
     const inv = inventoryMap(g, cat);
     let changed = 0;
     for (const f of favs) {
@@ -1173,6 +1316,29 @@
     nav?.classList.remove("active");
   }
 
+  function persistEnabled() {
+    try {
+      localStorage.setItem(ENABLED_LS, enabled ? "1" : "0");
+    } catch {}
+  }
+
+  function setEnabled(on) {
+    enabled = !!on;
+    persistEnabled();
+    if (!enabled) document.getElementById(BAR_ID)?.remove();
+    if (panel) renderPanel(true);
+    if (enabled) tick();
+  }
+
+  function setAutoCheck(on) {
+    autoCheckEnabled = !!on;
+    try {
+      localStorage.setItem(AUTOCHECK_LS, autoCheckEnabled ? "1" : "0");
+    } catch {}
+    if (autoCheckEnabled) autoCheckOpen = true;
+    if (panel) renderPanel(true);
+  }
+
   function togglePanel() {
     if (panel) {
       hidePanel();
@@ -1201,12 +1367,23 @@
     const key = favKey(f);
     const checked = isChecked(f);
     const isGather = f.kind === "Gathering";
-    const count = f.count === 0 ? "∞" : fmt(Number(f.count));
+    const derived = cat ? countOf(f, cat) : Number(f.count) || 0;
+    const count = derived === 0 ? "∞" : fmt(derived);
     const need = cat ? needOf(f, cat) : 0;
     const have = cat && inv ? haveOf(f, cat, inv) : 0;
     const hint = need > 0 ? `需 ${fmt(need)} 件，现有 ${fmt(have)} 件` : "标记为已收集";
     const action = isGather ? "采集" : "制造";
-    const qtyText = need > 0 ? `需 ${fmt(need)} 件 · ${action} ${count} 次` : `合计 ${count} 次`;
+    const res = isGather && cat ? cat.lookup(f.name, null).resource : null;
+    const minY = res ? gatherYieldMin(res) : 0;
+    const maxY = res ? Number(res.yieldMax) || Number(res.baseYield) || minY : 0;
+    const avgY = res ? gatherYield(res) : 0;
+    const avgCount = avgY > 0 && need > 0 ? Math.ceil(need / avgY) : null;
+    const yieldHint = res
+      ? `每次 ${minY}-${maxY} 个，保底约 ${count} 次${avgCount != null ? `，平均约 ${fmt(avgCount)} 次` : ""}`
+      : "";
+    const qtyText = need > 0
+      ? `需 ${fmt(need)} 件 · ${action} ${count} 次${isGather ? "（保底）" : ""}`
+      : `合计 ${count} 次`;
     const sources = f.sources && typeof f.sources === "object" ? Object.entries(f.sources) : [];
     const detail = sources
       .map(([k, v]) => `${String(k).replace(/^facility:/, "子建筑·").replace(/^plan:/, "清单·").replace(/^lodge$/, "渔舍").replace(/^legacy$/, "旧版")} ${v}`)
@@ -1219,7 +1396,7 @@
           <b style="font-weight:600;${checked ? "text-decoration:line-through;" : ""}">${esc(f.name)}</b>
           <span style="font-size:10px;padding:1px 5px;border-radius:4px;margin-left:6px;background:${isGather ? "rgb(21,94,90)" : "rgb(75,85,99)"};">${isGather ? "采集" : "制造"}</span>
         </div>
-        <div title="${esc(detail)}" style="opacity:.75;font-variant-numeric:tabular-nums;">${qtyText}${merged}</div>
+        <div title="${esc([detail, yieldHint].filter(Boolean).join(" · "))}" style="opacity:.75;font-variant-numeric:tabular-nums;">${qtyText}${merged}</div>
         <button type="button" data-fav-start="${esc(key)}" style="${PANEL_BTN}">▶ 开始</button>
         <button type="button" data-fav-queue="${esc(key)}" style="${PANEL_BTN}">＋ 入队</button>
         <button type="button" data-fav-del="${esc(key)}" style="${PANEL_DANGER}" title="删除这一项">✕</button>
@@ -1267,7 +1444,7 @@
     const g = getGameStore();
     const cat = g ? catalogFor(g) : null;
     if (autoCheckOpen && cat && g) {
-      autoCheckCollected(favs, cat, g);
+      if (autoCheckEnabled) autoCheckCollected(favs, cat, g);
       autoCheckOpen = false;
     }
     const inv = cat && g ? inventoryMap(g, cat) : new Map();
@@ -1298,6 +1475,12 @@
         <b style="font-size:15px;">🐟 渔舍收藏</b>
         <span style="opacity:.6;font-size:12px;">${groups.length} 组 · ${favs.length} 项 · 已收集 ${checkedTotal}</span>
         <span style="flex:1;"></span>
+        <label style="display:flex;align-items:center;gap:4px;font-size:11px;opacity:.8;cursor:pointer;">
+          <input type="checkbox" data-toggle-autocheck="1"${autoCheckEnabled ? " checked" : ""}
+            style="accent-color:#facc15;width:13px;height:13px;margin:0;cursor:pointer;">自动勾选
+        </label>
+        <button type="button" data-reset-checks="1" style="${PANEL_BTN}">重置勾选</button>
+        <button type="button" data-toggle-enabled="1" style="${PANEL_BTN}">${enabled ? "停用工具条" : "启用工具条"}</button>
         <button type="button" data-clear-all="1" style="${PANEL_DANGER}">${clearArmed ? "再点一次确认清空" : "清空全部"}</button>
         <span data-panel-close="1" title="关闭" style="cursor:pointer;opacity:.6;font-size:14px;padding:0 2px;">✕</span>
       </div>
@@ -1348,6 +1531,8 @@
       setPanelMsg("游戏数据还没加载好。", "warn");
       return;
     }
+    const cat = catalogFor(g);
+    const count = cat ? countOf(f, cat) : f.count;
     try {
       if (f.kind === "Gathering") {
         const r = (g.resources ?? []).find((x) => x.id === f.id);
@@ -1357,17 +1542,17 @@
         }
         if (toQueue) {
           g.addToQueue("Gathering", r.skillType, r.locationId ?? null, r.id, null, null, null, null,
-            f.count, null, null, null, null, null, null, null, false, 0);
+            count, null, null, null, null, null, null, null, false, 0);
         } else {
-          g.startActivity(r.skillType, r.locationId ?? null, r.id, f.count, "keep", 0);
+          g.startActivity(r.skillType, r.locationId ?? null, r.id, count, "keep", 0);
         }
       } else if (toQueue) {
         g.addToQueue("Crafting", null, null, null, f.prof, f.id, null, null,
-          f.count, null, null, null, null, null, null, null, false, 0);
+          count, null, null, null, null, null, null, null, false, 0);
       } else {
-        g.startCraftingActivity(f.prof, f.id, f.count, "keep", null);
+        g.startCraftingActivity(f.prof, f.id, count, "keep", null);
       }
-      setPanelMsg(`${toQueue ? "已入队" : "已开始"}：${f.name}${f.count === 0 ? "（∞）" : " ×" + f.count}`, "ok");
+      setPanelMsg(`${toQueue ? "已入队" : "已开始"}：${f.name}${count === 0 ? "（∞）" : " ×" + count}`, "ok");
     } catch (e) {
       setPanelMsg(`启动失败：${e?.message ?? e}`, "err");
     }
@@ -1379,6 +1564,35 @@
 
     if (t.closest("[data-panel-close]")) {
       hidePanel();
+      return;
+    }
+
+    const ac = t.closest("[data-toggle-autocheck]");
+    if (ac) {
+      ev.stopPropagation();
+      setAutoCheck(ac.checked);
+      return;
+    }
+
+    const resetChecks = t.closest("[data-reset-checks]");
+    if (resetChecks) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      checkedItems.clear();
+      autoChecked.clear();
+      autoSkipped.clear();
+      persistChecks();
+      persistAuto();
+      renderPanel(true);
+      setPanelMsg("已重置勾选", "ok");
+      return;
+    }
+
+    const toggle = t.closest("[data-toggle-enabled]");
+    if (toggle) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setEnabled(!enabled);
       return;
     }
 
@@ -1560,6 +1774,7 @@
     fmt,
     buildCatalog,
     gatherYield,
+    gatherYieldMin,
     favoriteFor,
     computeChain,
     buildBatch,
@@ -1573,9 +1788,11 @@
     isChecked,
     setChecked,
     clearChecked,
+    setAutoCheck,
     groupCheckState,
     groupKeyOf,
     needOf,
+    countOf,
     haveOf,
     autoCheckCollected,
     FAV_LS,
@@ -1590,6 +1807,11 @@
       setTimeout(boot, 300);
       return;
     }
+    try {
+      if (typeof GM_registerMenuCommand === "function") {
+        GM_registerMenuCommand("渔舍面板：开/关", () => setEnabled(!enabled));
+      }
+    } catch {}
     // 点其他侧栏入口时收起分组面板
     document.addEventListener("click", (e) => {
       if (!panel) return;
@@ -1616,7 +1838,7 @@
     setInterval(tick, 1200);
     tick();
     ensureApiData();
-    console.log(`${TAG} v1.7.1 已启动`);
+    console.log(`${TAG} v1.9.4 已启动`);
   }
 
   if (document.readyState === "loading") {
