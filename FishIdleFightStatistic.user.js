@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FishIdle 战斗统计
 // @namespace    fishidle-market-tracker
-// @version      5.13.0
+// @version      5.13.1
 // @description  全职业战斗检测（全玩家通用，不绑定任何玩家ID）：秒伤/承伤/回复/总伤害/经验/分均金币（只统计战斗掉落金币，交易行/邮件领取不计入）/按怪命中率/组队分块；战斗历史默认保存 72h，保留每名玩家完整统计、总览摘要与关键掉落时间；支持多选/单条删除；离线重连按战利品表补 HUD；可嵌入聊天栏右侧、拖动边界调整宽度并按宽度自动分栏；技能书与 T8 超稀有掉落提示（自己与队友名字，名称按线上物品目录补全，浮层/面板/顶栏/画中画/标题/可选提示音）；伤害与队伍表中的自己显示角色名；药剂剩余时间按游戏冷却精确计算；油猴菜单只保留“显示悬浮面板 / 显示顶部紧凑战斗条 / 调试模式 / 内存诊断”；隐藏由面板 ✕ 和顶部条“隐藏”各自完成；内容组合、命中率/技能经验贴片、死亡告警、伤害口径、重置统计都在悬浮面板的 ⚙ 选项里；聊天复读始终默认显示；秒伤使用本轮战斗会话计时与有效伤害口径（排除溢出，匹配游戏内 DPS）；手机窄屏适配；适配 messagepack 二进制协议并提示登录/连接异常；内置内存回收上限
 // @updateURL    https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleFightStatistic.user.js
 // @downloadURL  https://raw.githubusercontent.com/xiaomengxmeng/FishIdlScripts/master/FishIdleFightStatistic.user.js
@@ -150,6 +150,11 @@
 //     ③ 历史排序缓存，覆盖层分页 30 场，加载更多；关闭覆盖层清空选择；
 //     ④ 普通掉落不构造同步对象、不进去重签名；
 //     ⑤ 面板/聊天复读/技能贴片/嵌入布局降低刷新频率，隐藏页跳过 UI 绘制。
+// 45) v5.13.1 修复 1 秒“界面结束”垃圾记录与未知区域：
+//     ① 战斗结束检测改为以 game.combatState 为准，DOM 文案只作兜底；
+//     ② 必须连续 5 秒无战斗事件且 store 无战斗才判定界面结束，避免战斗界面改版误判；
+//     ③ 自动清理旧版 duration<=2 秒的“界面结束”垃圾历史；
+//     ④ zoneName 从 combatState / 活动 / 战斗顶部区域多处兜底，并即时记忆。
 (function () {
   "use strict";
   const RS = "\x1e";
@@ -655,6 +660,9 @@
     const endedAt = Number(row.endedAt);
     if (!Number.isFinite(startedAt) || !Number.isFinite(endedAt) || endedAt <= 0) return null;
     const durationSec = Number(row.durationSec) || Math.max(1, (endedAt - startedAt) / 1000);
+    const reason = String(row.reason || "未知");
+    // v5.13.1：旧版界面检测误判会生成 1 秒“界面结束”垃圾记录，加载时清理。
+    if (reason === "界面结束" && durationSec <= 2) return null;
     const xp = Number(row.xp) || 0;
     const gold = Number(row.gold) || 0;
     const xpPerHour = Number(row.xpPerHour);
@@ -732,7 +740,7 @@
       startedAt,
       endedAt,
       durationSec,
-      reason: String(row.reason || "未知"),
+      reason,
       zoneName: String(row.zoneName || ""),
       selfName: String(row.selfName || ""),
       kills: Number(row.kills) || 0,
@@ -755,7 +763,12 @@
     const before = historyState.records.length;
     const cutoff = now - historyRetentionMs();
     const records = historyState.records
-      .filter((r) => r && Number.isFinite(Number(r.endedAt)) && Number(r.endedAt) >= cutoff)
+      .filter((r) =>
+        r &&
+        Number.isFinite(Number(r.endedAt)) &&
+        Number(r.endedAt) >= cutoff &&
+        !(String(r.reason) === "界面结束" && Number(r.durationSec) <= 2)
+      )
       .sort((a, b) => Number(a.endedAt) - Number(b.endedAt));
     if (records.length > HISTORY_MAX_RECORDS) records.splice(0, records.length - HISTORY_MAX_RECORDS);
     historyState.records = records;
@@ -798,12 +811,14 @@
     historyState.watch = Array.isArray(parsed.watch)
       ? parsed.watch.map(normalizeWatchEntry).filter(Boolean).slice(0, 50)
       : [];
+    const rawRecordCount = Array.isArray(parsed.records) ? parsed.records.length : 0;
     historyState.records = Array.isArray(parsed.records)
       ? parsed.records.map(normalizeHistoryRecord).filter(Boolean)
       : [];
     pruneHistory(Date.now(), false);
-    // v5.13.0：旧版记录迁移后立即写回，移除 xpByType/xpRemain 等冗余字段
-    if (oldVersion !== HISTORY_VERSION) saveHistory();
+    // v5.13.0：旧版记录迁移后立即写回，移除 xpByType/xpRemain 等冗余字段；
+    // v5.13.1：清理 1 秒“界面结束”误判记录后也回写。
+    if (oldVersion !== HISTORY_VERSION || historyState.records.length !== rawRecordCount) saveHistory();
   }
   function watchEntryMatches(itemId, displayName) {
     const id = Number(itemId);
@@ -871,11 +886,12 @@
       dropHookTimer = null;
     }
   }, 30000);
-  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.13.0 · messagepack 协议 · HUD 面板 · 历史摘要/内存回收）", location.href);
+  console.log("[FishIdle战斗] 全职业战斗检测已加载（v5.13.1 · messagepack 协议 · HUD 面板 · 修复界面结束误判）", location.href);
   function emptyCombat(active) {
     return {
       active,
       startedAt: active ? Date.now() : 0,
+      lastEventAt: active ? Date.now() : 0,
       resetAt: 0,
       dealt: 0,
       taken: 0,
@@ -1225,6 +1241,7 @@
         else startCombatMeter();
       }
       syncPlayersFromArg(arg);
+      rememberZoneFromArg(arg);
       return;
     }
     if (msg.target === "CombatTick") {
@@ -1236,6 +1253,8 @@
       eventList(arg).forEach(ingestLootEvent);
       if (arg && (arg.players || arg.Players)?.length) {
         if (!state.combat.active) startCombatMeter();
+        state.combat.lastEventAt = Date.now();
+        rememberZoneFromArg(arg);
         syncPlayersFromArg(arg);
         if (state.combat.active) renderCombatHud();
       }
@@ -1408,6 +1427,8 @@
     };
   }
   function buildHistoryRecord(reason, startedAt, endedAt, durationSec) {
+    // 防止界面检测误判造成 1 秒“界面结束”垃圾历史
+    if (String(reason) === "界面结束" && Number(durationSec) <= 2) return null;
     const snap = gameCombatSnapshot();
     const selfId = String(characterId() || "");
     const fighters = fighterList().map((f) => {
@@ -1725,7 +1746,19 @@
     });
     return parts.length ? `药 ${parts.join(" · ")}` : "";
   }
-  function gameInCombatUi() {
+  function rememberZoneFromArg(arg) {
+    if (!arg) return;
+    const st = arg.state || arg.State || arg.combatState || arg.CombatState || arg;
+    const name =
+      pick(st, "zoneName", "ZoneName", "combatZoneName", "CombatZoneName") ||
+      pick(arg, "zoneName", "ZoneName", "combatZoneName", "CombatZoneName");
+    if (name) state.combat.zoneName = String(name);
+  }
+  function gameInCombatUi(snap) {
+    // 优先使用游戏 store 的 combatState，DOM 只作为拿不到 store 时的兜底。
+    // 战斗界面改版后 `.combat-active-panel` / “进行中” 文案可能变化，不能再据此直接结束战斗。
+    const s = snap === undefined ? gameCombatSnapshot() : snap;
+    if (s) return !!s.inCombat;
     if (document.querySelector(".combat-active-panel")) return true;
     const btn = [...document.querySelectorAll(".skill-entry")].find((el) =>
       (el.querySelector(".sk-name")?.textContent || "").trim() === "战斗区域"
@@ -1993,6 +2026,7 @@
     return Math.max(0, parseLogAmount(entry));
   }
   function ingestEvent(entry) {
+    if (state.combat.active) state.combat.lastEventAt = Date.now();
     const type = String(pick(entry, "type", "Type") || "");
     const source = pick(entry, "source", "Source");
     const target = pick(entry, "target", "Target");
@@ -2900,6 +2934,8 @@
       if (state.combat.seenSeq.size > 2500) state.combat.seenSeq.clear();
     }
     if (!state.combat.active) startCombatMeter();
+    state.combat.lastEventAt = Date.now();
+    rememberZoneFromArg(arg);
     syncPlayersFromArg(arg);
     syncMonstersFromArg(arg);
     eventList(arg).forEach(ingestEvent);
@@ -3729,11 +3765,15 @@
       : null;
     // 当前游戏的 combatState 自带 zoneName，优先使用，避免 combatZones 尚未加载时显示未知
     const zoneName =
-      pick(cs, "zoneName", "ZoneName") ||
+      pick(cs, "zoneName", "ZoneName", "combatZoneName", "CombatZoneName") ||
       zone?.name ||
       cs?.zone?.name ||
+      cs?.dungeon?.name ||
+      g.currentActivity?.zoneName ||
+      g.currentActivity?.zone?.name ||
       scrapeZoneName() ||
       (zoneId != null ? `#${zoneId}` : "");
+    if (zoneName && !String(zoneName).startsWith("#")) state.combat.zoneName = String(zoneName);
     const kills = Number(cs?.killCount);
     const gold = Number(g.gold);
     return {
@@ -6337,7 +6377,7 @@
     });
     const mapSize = (map) => (map instanceof Map || map instanceof Set ? map.size : 0);
     const report = {
-      version: "5.13.0",
+      version: "5.13.1",
       heapMiB: mem ? Math.round((mem.usedJSHeapSize / 1048576) * 10) / 10 : null,
       totalHeapMiB: mem ? Math.round((mem.totalJSHeapSize / 1048576) * 10) / 10 : null,
       history: {
@@ -6479,6 +6519,7 @@
   let lastDockPaintAt = 0;
   let lastLegacyPaintAt = 0;
   let lastMemoryLogAt = 0;
+  let combatUiMissingSince = 0;
   setInterval(() => {
     if (!document.body) return;
     const sweepNow = Date.now();
@@ -6489,7 +6530,25 @@
     checkLootReconnect();
     maybePruneHistory(sweepNow);
     maybeResetIdleCombat(sweepNow);
-    if (state.combat.active && gameInCombatUi() === false) stopCombatMeter("界面结束");
+    if (state.combat.active) {
+      const snap = gameCombatSnapshot();
+      if (snap?.zoneName) state.combat.zoneName = snap.zoneName;
+      const uiInCombat = gameInCombatUi(snap);
+      if (snap && snap.inCombat === false && uiInCombat === false) {
+        if (!combatUiMissingSince) combatUiMissingSince = sweepNow;
+        if (
+          sweepNow - combatUiMissingSince >= 5000 &&
+          sweepNow - (state.combat.lastEventAt || 0) >= 5000
+        ) {
+          stopCombatMeter("界面结束");
+          combatUiMissingSince = 0;
+        }
+      } else {
+        combatUiMissingSince = 0;
+      }
+    } else {
+      combatUiMissingSince = 0;
+    }
     if (state.combat.active) {
       scrapeCombatPotionQty();
       fetchPotionSlots(false);
